@@ -1,0 +1,653 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { InboxStore } from "../src/inbox.ts";
+import { Supervisor, formatStatusWidget, type DispatchSnapshot } from "../src/supervisor.ts";
+import { CANCELLED_MESSAGE, type WorkerAdapter, type WorkerCallbacks, type WorkerHandle, type WorkerLaunchSpec, type WorkerOutcome } from "../src/worker.ts";
+import { ToolError, type Outcome } from "../src/types.ts";
+
+class FakeHandle implements WorkerHandle {
+	readonly pid = 424242;
+	cancelCalls = 0;
+	private resolveDone!: (outcome: WorkerOutcome) => void;
+	readonly done: Promise<WorkerOutcome>;
+	constructor(
+		readonly callbacks: WorkerCallbacks,
+		readonly spec: WorkerLaunchSpec,
+		private readonly autoCancel: boolean,
+	) {
+		this.done = new Promise((resolve) => {
+			this.resolveDone = resolve;
+		});
+	}
+	cancelFinish(): void {
+		this.resolveDone({ kind: "cancelled", message: CANCELLED_MESSAGE });
+	}
+	complete(text: string): void {
+		this.resolveDone({ kind: "completed", text });
+	}
+	fail(message: string): void {
+		this.resolveDone({ kind: "failed", message });
+	}
+	unexpectedExit(message: string): void {
+		this.callbacks.onUnexpectedExit?.({ kind: "failed", message });
+	}
+	failUnavailable(message: string): void {
+		this.resolveDone({ kind: "failed", message, startupFailure: "model_unavailable" });
+	}
+	activity(phase: "tool" | "responding" | "waiting", tool?: string): void {
+		this.callbacks.onActivity({ phase, tool });
+	}
+	cancel(): Promise<void> {
+		this.cancelCalls++;
+		this.callbacks.onActivity({ phase: "stopping" });
+		if (this.autoCancel) this.resolveDone({ kind: "cancelled", message: CANCELLED_MESSAGE });
+		return Promise.resolve();
+	}
+}
+
+class FakeAdapter implements WorkerAdapter {
+	handles: FakeHandle[] = [];
+	autoCancel = true;
+	failLaunch = false;
+	unavailableModels = new Set<string>();
+	launch(spec: WorkerLaunchSpec, callbacks: WorkerCallbacks): WorkerHandle {
+		if (this.failLaunch) throw new Error("spawn exploded");
+		const handle = new FakeHandle(callbacks, spec, this.autoCancel);
+		this.handles.push(handle);
+		if (this.unavailableModels.has(spec.modelId)) {
+			handle.failUnavailable(`Unknown provider "${spec.provider}"`);
+		}
+		return handle;
+	}
+}
+
+interface Harness {
+	dir: string;
+	supervisor: Supervisor;
+	adapter: FakeAdapter;
+	inbox: InboxStore;
+	notices: Array<{ jobId: string; name: string; outcome: Outcome; inboxAtNotice: string }>;
+	warnings: string[];
+	widgetUpdates: Array<string[] | undefined>;
+	setMono(ms: number): void;
+	snapshot(): DispatchSnapshot;
+	flush(): Promise<void>;
+}
+
+async function flush(times = 10): Promise<void> {
+	for (let i = 0; i < times; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, label = "condition"): Promise<void> {
+	for (let i = 0; i < 200; i++) {
+		if (await predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	throw new Error(`timed out waiting for ${label}`);
+}
+
+async function makeHarness(options: { settingsGate?: Promise<void>; autoCancel?: boolean; settings?: Record<string, unknown>; cleanupConfirmTimeoutMs?: number } = {}): Promise<Harness> {
+	const dir = await mkdtemp(join(tmpdir(), "pss-sup-"));
+	const inbox = new InboxStore(join(dir, "inbox", "main.json"));
+	const adapter = new FakeAdapter();
+	adapter.autoCancel = options.autoCancel ?? true;
+	let mono = 1000;
+	const notices: Harness["notices"] = [];
+	const warnings: string[] = [];
+	const widgetUpdates: Harness["widgetUpdates"] = [];
+	let jobCounter = 0;
+	const supervisor = new Supervisor({
+		inbox,
+		adapter,
+		createFork: () => ({ sessionFile: join(dir, "worker.jsonl"), sessionId: "worker-session" }),
+		resolveWebToolsEntry: async () => "/pkg/index.ts",
+		loadSettings: async () => {
+			await options.settingsGate;
+			return { settings: (options.settings ?? {}) as never };
+		},
+		cleanupConfirmTimeoutMs: options.cleanupConfirmTimeoutMs ?? 8000,
+		sendNotice: (notice) => {
+			let inboxAtNotice = "";
+			try {
+				inboxAtNotice = readFileSync(inbox.filePath, "utf8");
+			} catch {
+				inboxAtNotice = "<missing>";
+			}
+			notices.push({ ...notice, inboxAtNotice });
+		},
+		onStatusChange: (rows) => widgetUpdates.push(rows),
+		notifyWarning: (message) => warnings.push(message),
+		nowMono: () => mono,
+		nowWall: () => new Date(1700000000000 + mono),
+		makeJobId: () => `job${++jobCounter}`,
+		widgetIntervalMs: 50,
+	});
+	return {
+		dir,
+		supervisor,
+		adapter,
+		inbox,
+		notices,
+		warnings,
+		widgetUpdates,
+		setMono: (ms) => {
+			mono = ms;
+		},
+		snapshot: () => ({
+			cwd: dir,
+			agentDir: dir,
+			sessionDir: dir,
+			parentSessionFile: "/tmp/parent.jsonl",
+			primaryModel: { provider: "prim", id: "main", thinking: "high" },
+			branch: [],
+			toolCallId: "call-1",
+			projectTrusted: true,
+			modelExists: () => true,
+			defaultThinkingFor: () => "low",
+		}),
+		flush,
+	};
+}
+
+const startInput = { action: "start" as const, name: "Job", task: "do it", type: "scout" as const, context: "fresh" as const };
+
+async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
+	await assert.rejects(promise, (error: unknown) => {
+		assert.ok(error instanceof ToolError);
+		assert.equal(error.code, code);
+		return true;
+	});
+}
+
+test("capacity is reserved synchronously: a fourth simultaneous start is at_capacity with no job", async () => {
+	const h = await makeHarness();
+	try {
+		const results: Array<{ ok: boolean; code?: string }> = [];
+		for (let i = 0; i < 5; i++) {
+			try {
+				h.supervisor.start({ ...startInput, name: `J${i}` }, h.snapshot());
+				results.push({ ok: true });
+			} catch (error) {
+				assert.ok(error instanceof ToolError);
+				results.push({ ok: false, code: error.code });
+			}
+		}
+		assert.deepEqual(
+			results.map((r) => r.ok),
+			[true, true, true, false, false],
+		);
+		assert.equal(results[3]?.code, "at_capacity");
+		const status = await h.supervisor.status();
+		assert.deepEqual(status.capacity, { limit: 3, occupied: 3, available: 0 });
+		assert.equal(status.active.length, 3);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-read", async () => {
+	const h = await makeHarness({ autoCancel: false });
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		assert.equal(started.state, "running");
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		const handle = h.adapter.handles[0]!;
+
+		h.setMono(9000);
+		handle.activity("responding");
+		assert.deepEqual(h.widgetUpdates.at(-1), ["[scout] Job · thinking · 0s / 8s"]);
+		assert.equal((await h.supervisor.status()).active[0]?.activity.phase, "responding");
+		handle.activity("tool", "read");
+		let status = await h.supervisor.status();
+		assert.equal(status.active[0]?.activity.phase, "tool");
+		assert.equal(status.active[0]?.activity.tool, "read");
+		assert.equal(status.active[0]?.activity.elapsedSeconds, 0);
+		assert.equal(status.active[0]?.elapsedSeconds, 8);
+		h.setMono(14000);
+		status = await h.supervisor.status();
+		assert.equal(status.active[0]?.activity.elapsedSeconds, 5);
+		await waitFor(() => h.widgetUpdates.at(-1)?.[0] === "[scout] Job · read · 5s / 13s", "widget timer refresh");
+
+		await expectCode(h.supervisor.result(started.jobId), "result_not_ready");
+
+		const cancelled = await h.supervisor.cancel(started.jobId);
+		assert.deepEqual(cancelled, { jobId: started.jobId, name: "Job", state: "cancelling" });
+		// Cancelling still occupies the slot until the worker stops.
+		status = await h.supervisor.status();
+		assert.equal(status.capacity.occupied, 1);
+		assert.equal(status.active[0]?.state, "cancelling");
+		assert.equal(status.active[0]?.activity.phase, "stopping");
+
+		const again = await h.supervisor.cancel(started.jobId);
+		assert.equal(again.state, "cancelling");
+		assert.equal(handle.cancelCalls, 1, "repeated cancel must not request another stop");
+
+		handle.cancelFinish();
+		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 0, "slot freed");
+		assert.equal(h.widgetUpdates.at(-1), undefined, "last slot release clears the widget");
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.outcome, "cancelled");
+		assert.deepEqual(await h.supervisor.result(started.jobId), result, "repeat read returns the same message");
+
+		const terminalCancel = await h.supervisor.cancel(started.jobId);
+		assert.equal(terminalCancel.state, "cancelled");
+		assert.equal(handle.cancelCalls, 1);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("completion persists to the inbox before the notice is sent", async () => {
+	const h = await makeHarness();
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		h.adapter.handles[0]!.complete("all done");
+		await waitFor(() => h.notices.length === 1, "notice");
+		assert.equal(h.notices[0]?.outcome, "completed");
+		const inboxAtNotice = JSON.parse(h.notices[0]!.inboxAtNotice) as Record<string, { read: boolean; message: string }>;
+		assert.equal(inboxAtNotice[started.jobId]?.message, "all done");
+		assert.equal(inboxAtNotice[started.jobId]?.read, false);
+
+		const status = await h.supervisor.status();
+		assert.deepEqual(status.unread, [{ jobId: started.jobId, name: "Job", outcome: "completed" }]);
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.message, "all done");
+		assert.deepEqual((await h.supervisor.status()).unread, []);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("a crash result is readable at capacity and confirmed cleanup only releases its slot", async () => {
+	const h = await makeHarness();
+	try {
+		const crashed = h.supervisor.start({ ...startInput, name: "Crashed" }, h.snapshot());
+		const running = h.supervisor.start(startInput, h.snapshot());
+		h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 3, "worker launches");
+		const handle = h.adapter.handles[0]!;
+		const message = "Worker exited unexpectedly; inspect its saved session fork.";
+		handle.unexpectedExit(message);
+		await waitFor(() => h.notices.length === 1, "crash notice while cleanup is pending");
+		const [notice] = h.notices;
+		assert.equal(notice!.jobId, crashed.jobId);
+		assert.equal(notice!.outcome, "failed");
+		const saved = JSON.parse(notice!.inboxAtNotice)[crashed.jobId];
+		assert.equal(saved.message, message);
+		assert.equal(saved.read, false);
+
+		handle.activity("responding"); // Buffered activity must not hide cleanup.
+		const status = await h.supervisor.status();
+		assert.deepEqual(status.capacity, { limit: 3, occupied: 3, available: 0 });
+		const active = status.active.find((job) => job.jobId === crashed.jobId);
+		assert.equal(active?.state, "cancelling");
+		assert.equal(active?.activity.phase, "stopping");
+		assert.deepEqual(status.unread, [{ jobId: crashed.jobId, name: crashed.name, outcome: "failed" }]);
+		assert.throws(() => h.supervisor.start(startInput, h.snapshot()), { code: "at_capacity" });
+		await expectCode(h.supervisor.result(running.jobId), "result_not_ready");
+
+		const result = await h.supervisor.result(crashed.jobId);
+		assert.equal(result.outcome, "failed");
+		assert.equal(result.message, message);
+		assert.deepEqual(await h.supervisor.result(crashed.jobId), result);
+		assert.deepEqual((await h.supervisor.status()).unread, []);
+		assert.equal((await h.supervisor.cancel(crashed.jobId)).state, "cancelling");
+		assert.equal(handle.cancelCalls, 0);
+
+		h.setMono(9000);
+		handle.fail("cleanup confirmation must not replace the published failure");
+		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 2, "slot freed after confirmation");
+		assert.deepEqual(await h.inbox.readAll(), { [crashed.jobId]: { ...saved, read: true } });
+		assert.deepEqual(await h.supervisor.result(crashed.jobId), result);
+		assert.equal((await h.supervisor.cancel(crashed.jobId)).state, "failed");
+		assert.equal(h.notices.length, 1);
+	} finally {
+		await h.supervisor.shutdown();
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("startup failure after acceptance is a readable failed inbox outcome (successful read)", async () => {
+	const h = await makeHarness();
+	h.adapter.failLaunch = true;
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(async () => (await h.inbox.readAll())[started.jobId] !== undefined, "failed inbox record");
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.outcome, "failed");
+		assert.match(result.message, /spawn exploded/);
+		assert.equal(h.notices.length, 1);
+		assert.equal(h.notices[0]?.outcome, "failed");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("unknown jobs are rejected, including ids owned by another session", async () => {
+	const a = await makeHarness();
+	const b = await makeHarness();
+	try {
+		const started = a.supervisor.start(startInput, a.snapshot());
+		await expectCode(b.supervisor.result(started.jobId), "unknown_job");
+		await expectCode(b.supervisor.cancel(started.jobId), "unknown_job");
+		await expectCode(a.supervisor.result("does-not-exist"), "unknown_job");
+	} finally {
+		await a.supervisor.shutdown().catch(() => undefined);
+		await b.supervisor.shutdown().catch(() => undefined);
+		await rm(a.dir, { recursive: true, force: true });
+		await rm(b.dir, { recursive: true, force: true });
+	}
+});
+
+test("committed /tree navigation cancels silently: record saved, no notice (finish-vs-switch race)", async () => {
+	const h = await makeHarness({ autoCancel: false });
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		const treePromise = h.supervisor.handleSessionTree();
+		await flush();
+		// Worker finishes naturally just after navigation invalidated its owner.
+		h.adapter.handles[0]!.complete("beat the switch");
+		await treePromise;
+		const record = (await h.inbox.readAll())[started.jobId];
+		assert.equal(record?.outcome, "completed");
+		assert.equal(record?.read, false);
+		assert.equal(h.notices.length, 0, "no notice may wake the replacement branch");
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.message, "beat the switch");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("cancel during startup (before a worker handle exists) still terminates as cancelled", async () => {
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const h = await makeHarness({ settingsGate: gate });
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		const cancelled = await h.supervisor.cancel(started.jobId);
+		assert.equal(cancelled.state, "cancelling");
+		release();
+		await waitFor(async () => (await h.inbox.readAll())[started.jobId] !== undefined, "cancelled inbox record");
+		assert.equal(h.adapter.handles.length, 0, "worker must never launch after a startup cancel");
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.outcome, "cancelled");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("malformed inbox: slot is freed, file preserved, reads report inbox_unavailable", async () => {
+	const h = await makeHarness();
+	try {
+		await mkdir(join(h.dir, "inbox"), { recursive: true });
+		await writeFile(h.inbox.filePath, "{broken", "utf8");
+		const started = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		h.adapter.handles[0]!.complete("lost");
+		await waitFor(() => h.warnings.length > 0, "storage warning");
+		assert.equal(readFileSync(h.inbox.filePath, "utf8"), "{broken");
+		assert.equal(h.notices.length, 0);
+		await expectCode(h.supervisor.result(started.jobId), "inbox_unavailable");
+		await expectCode(h.supervisor.status(), "inbox_unavailable");
+		// Slot was freed despite the failed write: a new start is accepted.
+		const second = h.supervisor.start(startInput, h.snapshot());
+		assert.ok(second.jobId);
+		h.adapter.handles[1]?.complete("second");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("crash inbox write failure warns without announcing or releasing the slot", async () => {
+	const h = await makeHarness();
+	try {
+		await mkdir(join(h.dir, "inbox"), { recursive: true });
+		await writeFile(h.inbox.filePath, "{broken", "utf8");
+		const { jobId } = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		const handle = h.adapter.handles[0]!;
+		handle.unexpectedExit("crash");
+		await waitFor(() => h.warnings.length === 1, "storage warning before cleanup");
+		assert.equal(readFileSync(h.inbox.filePath, "utf8"), "{broken");
+		assert.equal(h.notices.length, 0);
+		await rm(h.inbox.filePath);
+		await expectCode(h.supervisor.result(jobId), "inbox_unavailable");
+		assert.equal((await h.supervisor.status()).capacity.occupied, 1);
+
+		handle.fail("cleanup confirmed");
+		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 0, "slot freed");
+		await expectCode(h.supervisor.result(jobId), "inbox_unavailable");
+		assert.equal(h.warnings.length, 1);
+		assert.equal(h.notices.length, 0);
+	} finally {
+		await h.supervisor.shutdown();
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("widget hides brief tools, reveals sustained tools, and resets the thinking clock", async (t) => {
+	const h = await makeHarness();
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	try {
+		const { jobId } = h.supervisor.start(startInput, h.snapshot());
+		await h.flush();
+		const handle = h.adapter.handles[0]!;
+		let mono = 1000;
+		const advance = (ms: number) => {
+			h.setMono(mono += ms);
+			t.mock.timers.tick(ms);
+		};
+		const row = (activity: string) => assert.deepEqual(h.widgetUpdates.at(-1), [`[scout] Job · ${activity}`]);
+
+		advance(1000);
+		handle.activity("responding");
+		advance(2100);
+		handle.activity("tool", "read");
+		row("thinking · 2s / 3s");
+		const status = await h.supervisor.status();
+		assert.equal(status.active[0]?.activity.tool, "read", "model status sees the tool immediately");
+		advance(100);
+		handle.activity("responding");
+		row("thinking · 0s / 3s");
+		advance(1200);
+		row("thinking · 1s / 4s");
+
+		handle.activity("tool", "grep");
+		advance(125);
+		handle.activity("tool", "bash");
+		advance(249); // Includes grep's obsolete deadline, but not bash's.
+		row("thinking · 1s / 4s");
+		advance(1);
+		row("bash · 0s / 4s");
+		advance(800);
+		row("bash · 1s / 5s");
+
+		handle.activity("tool", "write");
+		await h.supervisor.cancel(jobId);
+		row("stopping · 0s / 5s");
+		await h.supervisor.shutdown();
+		assert.equal(h.widgetUpdates.at(-1), undefined);
+		const updates = h.widgetUpdates.length;
+		advance(250);
+		assert.equal(h.widgetUpdates.length, updates, "no delayed refresh after teardown");
+		assert.ok(!h.widgetUpdates.flat().some((line) => / · (read|grep|write) · /.test(line ?? "")));
+	} finally {
+		await h.supervisor.shutdown();
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("widget formats one row per job in order, with activity and total elapsed", () => {
+	const fortyChars = "a".repeat(39) + "😀";
+	const rows = formatStatusWidget(
+		[
+			{
+				type: "edit",
+				name: "Fix crash worker result",
+				startedMono: 1000,
+				activity: { phase: "responding", startedAt: "", startedMono: 101000 },
+			},
+			{
+				type: "scout",
+				name: fortyChars,
+				startedMono: 90000,
+				activity: { phase: "tool", tool: "grep", startedAt: "", startedMono: 96000 },
+			},
+			{
+				type: "full",
+				name: fortyChars + "b",
+				startedMono: 101000,
+				activity: { phase: "waiting", startedAt: "", startedMono: 104000 },
+			},
+		],
+		104900,
+	);
+	assert.deepEqual(rows, [
+		"[edit] Fix crash worker result · thinking · 3s / 1m43s",
+		`[scout] ${fortyChars} · grep · 8s / 14s`,
+		`[full] ${"a".repeat(35)}… · waiting · 0s / 3s`,
+	]);
+	assert.equal(formatStatusWidget([], 104900), undefined);
+});
+
+test("unconfirmed cleanup keeps the slot occupied and sends no notice until confirmed", async () => {
+	const h = await makeHarness({ autoCancel: false, cleanupConfirmTimeoutMs: 60 });
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		await h.supervisor.handleSessionTree();
+		// Bounded teardown gave up confirming, but must not claim success.
+		assert.ok(h.warnings.some((w) => w.includes("could not be confirmed stopped")), h.warnings.join(" | "));
+		let status = await h.supervisor.status();
+		assert.equal(status.capacity.occupied, 1, "slot stays occupied while unconfirmed");
+		assert.equal(status.active[0]?.state, "cancelling");
+		assert.deepEqual(await h.inbox.readAll(), {}, "no terminal record yet");
+		assert.equal(h.notices.length, 0);
+		await expectCode(h.supervisor.result(started.jobId), "result_not_ready");
+
+		// Cleanup eventually confirms: exactly one terminal record, slot freed, still no notice (silent).
+		h.adapter.handles[0]!.complete("late result");
+		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 0, "slot freed after confirmation");
+		const all = await h.inbox.readAll();
+		assert.deepEqual(Object.keys(all), [started.jobId]);
+		assert.equal(all[started.jobId]?.outcome, "completed");
+		assert.equal(h.notices.length, 0);
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.message, "late result");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("inherited-name job ids are unknown; malformed inbox surfaces on cancel too", async () => {
+	const h = await makeHarness();
+	try {
+		await expectCode(h.supervisor.result("toString"), "unknown_job");
+		await expectCode(h.supervisor.cancel("toString"), "unknown_job");
+		await expectCode(h.supervisor.cancel("__proto__"), "unknown_job");
+		await mkdir(join(h.dir, "inbox"), { recursive: true });
+		await writeFile(h.inbox.filePath, "{broken", "utf8");
+		await expectCode(h.supervisor.cancel("anything"), "inbox_unavailable");
+		await expectCode(h.supervisor.result("anything"), "inbox_unavailable");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("configured model unavailable in worker falls back once to primary model+thinking", async () => {
+	const h = await makeHarness({
+		settings: { scout: { model: "extfixture/ext-model", thinking: "low" } },
+	});
+	h.adapter.unavailableModels.add("ext-model");
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 2, "fallback launch");
+		assert.equal(h.adapter.handles[0]?.spec.modelId, "ext-model");
+		assert.equal(h.adapter.handles[0]?.spec.thinking, "low");
+		assert.equal(h.adapter.handles[1]?.spec.provider, "prim");
+		assert.equal(h.adapter.handles[1]?.spec.modelId, "main");
+		assert.equal(h.adapter.handles[1]?.spec.thinking, "high", "fallback ignores configured thinking");
+		h.adapter.handles[1]!.complete("fallback answer");
+		await waitFor(async () => (await h.inbox.readAll())[started.jobId] !== undefined, "inbox record");
+		assert.equal(h.adapter.handles.length, 2, "exactly one fallback attempt");
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.outcome, "completed");
+		assert.equal(result.message, "fallback answer");
+		assert.equal(Object.keys(await h.inbox.readAll()).length, 1);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("failed fallback produces one actionable failed outcome and does not retry again", async () => {
+	const h = await makeHarness({
+		settings: { scout: { model: "extfixture/ext-model", thinking: "low" } },
+	});
+	h.adapter.unavailableModels.add("ext-model");
+	h.adapter.unavailableModels.add("main");
+	try {
+		const started = h.supervisor.start(startInput, h.snapshot());
+		await waitFor(async () => (await h.inbox.readAll())[started.jobId] !== undefined, "failed inbox record");
+		assert.equal(h.adapter.handles.length, 2, "no third attempt");
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.outcome, "failed");
+		assert.match(result.message, /extfixture\/ext-model/);
+		assert.match(result.message, /prim\/main/);
+		assert.equal(Object.keys(await h.inbox.readAll()).length, 1, "exactly one terminal record");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("ordinary startup failure and same-model unavailable do not trigger fallback", async () => {
+	const ordinary = await makeHarness({
+		settings: { scout: { model: "extfixture/ext-model" } },
+	});
+	try {
+		const started = ordinary.supervisor.start(startInput, ordinary.snapshot());
+		await waitFor(() => ordinary.adapter.handles.length === 1, "launch");
+		ordinary.adapter.handles[0]!.fail("boom");
+		await waitFor(async () => (await ordinary.inbox.readAll())[started.jobId] !== undefined, "failed record");
+		assert.equal(ordinary.adapter.handles.length, 1, "no fallback on ordinary failure");
+		assert.equal((await ordinary.supervisor.result(started.jobId)).outcome, "failed");
+	} finally {
+		await ordinary.supervisor.shutdown().catch(() => undefined);
+		await rm(ordinary.dir, { recursive: true, force: true });
+	}
+
+	const same = await makeHarness({
+		settings: { scout: { model: "prim/main", thinking: "low" } },
+	});
+	same.adapter.unavailableModels.add("main");
+	try {
+		const started = same.supervisor.start(startInput, same.snapshot());
+		await waitFor(async () => (await same.inbox.readAll())[started.jobId] !== undefined, "failed record");
+		assert.equal(same.adapter.handles.length, 1, "no retry of the same unavailable model");
+		const result = await same.supervisor.result(started.jobId);
+		assert.equal(result.outcome, "failed");
+		assert.match(result.message, /no fallback was attempted/);
+	} finally {
+		await same.supervisor.shutdown().catch(() => undefined);
+		await rm(same.dir, { recursive: true, force: true });
+	}
+});

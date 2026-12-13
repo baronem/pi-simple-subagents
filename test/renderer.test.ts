@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import simpleSubagents from "../src/index.ts";
+
+type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
+type RenderCall = NonNullable<Tool["renderCall"]>;
+type RenderResult = NonNullable<Tool["renderResult"]>;
+
+async function renderers() {
+	let tool: Tool | undefined;
+	let start: (() => Promise<void>) | undefined;
+	simpleSubagents({
+		registerTool: (definition: Tool) => { tool = definition; },
+		on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => {
+			if (event === "session_start") {
+				start = () => handler({ type: event }, {
+					mode: "rpc",
+					hasUI: false,
+					sessionManager: {
+						getSessionDir: () => "/unused",
+						getSessionFile: () => "/unused/session.jsonl",
+						getSessionId: () => "renderer-test",
+					},
+				});
+			}
+			return () => {};
+		},
+	} as unknown as ExtensionAPI);
+	assert.ok(start);
+	await start();
+	const renderCall = tool?.renderCall;
+	const renderResult = tool?.renderResult;
+	assert.ok(renderCall);
+	assert.ok(renderResult);
+	const theme = { bold: (text: string) => text, fg: (_color: string, text: string) => text } as Parameters<RenderCall>[1];
+	const lines = (component: ReturnType<RenderCall>) => component.render(512).map((line) => line.trimEnd()).join("\n");
+	return {
+		call: (args: unknown, expanded: boolean) =>
+			lines(renderCall(args, theme, { args, expanded } as Parameters<RenderCall>[2])),
+		result: (text: string, expanded: boolean, isError = false) => lines(renderResult(
+			{ content: [{ type: "text", text }], details: undefined },
+			{ expanded, isPartial: false }, theme, { expanded, isError } as Parameters<RenderResult>[3],
+		)),
+	};
+}
+
+test("subagent call expansion shows the original name and the whole multiline task", async () => {
+	const { call } = await renderers();
+	const name = `long-name-${"x".repeat(150)}-end`;
+	const args = { action: "start", type: "edit", context: "fresh", name, task: "First step\n\n  Indented step\nFinal step" };
+	assert.equal(call(args, false), `subagent start edit/fresh ${name}`);
+	assert.equal(call(args, true), [
+		"subagent", "  action: start", "  type: edit", "  context: fresh", `  name: ${name}`,
+		"  task: First step", "", "      Indented step", "    Final step",
+	].join("\n"));
+});
+
+test("subagent result expansion shows full start, cancel, and status payloads", async () => {
+	const { result } = await renderers();
+	const start = { jobId: "job", name: "worker", state: "running" };
+	const cancel = { ...start, state: "cancelling" };
+	const status = {
+		capacity: { limit: 3, occupied: 1, available: 2 },
+		active: [{ ...start, activity: { phase: "tool", tool: "read", elapsedSeconds: 9 } }],
+		unread: [{ jobId: "older", name: "finished worker", outcome: "completed" }],
+	};
+	assert.equal(result(JSON.stringify(start), false), "✓ worker (job) running");
+	assert.equal(result(JSON.stringify(cancel), false), "✓ worker (job) cancelling");
+	assert.equal(result(JSON.stringify(status), false), "workers 1/3 active, 1 unread");
+	for (const payload of [start, cancel, status]) {
+		assert.deepEqual(JSON.parse(result(JSON.stringify(payload), true)), payload);
+	}
+});
+
+test("subagent result expansion preserves complete answers and errors as plain text", async () => {
+	const { result } = await renderers();
+	const message = `${"x".repeat(150)}\n\n  Plain **text**\nLast line`;
+	const metadata = { jobId: "job", name: "worker", outcome: "completed", finishedAt: "2026-01-01T00:00:00Z" };
+	const answer = JSON.stringify({ ...metadata, message });
+	assert.equal(result(answer, false), `✓ worker (completed) ${"x".repeat(90)}…`);
+	assert.equal(result(answer, true), `${JSON.stringify(metadata, null, 2)}\n\nmessage:\n${message}`);
+	const error = { code: "invalid_input", message: "First error line\nFinal error line" };
+	assert.equal(result(JSON.stringify(error), true, true), '{\n  "code": "invalid_input"\n}\n\nmessage:\nFirst error line\nFinal error line');
+	assert.equal(result("Raw Pi error\nMore detail", true, true), "Raw Pi error\nMore detail");
+});
