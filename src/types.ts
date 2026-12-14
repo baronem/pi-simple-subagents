@@ -77,8 +77,14 @@ export interface InboxMessageRecord {
 	message: string;
 }
 
+export type FileRule = { readonly allowlist: readonly string[] } | { readonly denylist: readonly string[] };
+export interface FilePolicy {
+	readonly readScope?: FileRule;
+	readonly writeScope?: FileRule;
+}
+
 export type ParsedToolInput =
-	| { action: "start"; name: string; task: string; type: WorkerType; context: ContextMode }
+	| { action: "start"; name: string; task: string; type: WorkerType; context: ContextMode; filePolicy?: FilePolicy }
 	| { action: "status" }
 	| { action: "result"; jobId: string }
 	| { action: "cancel"; jobId: string };

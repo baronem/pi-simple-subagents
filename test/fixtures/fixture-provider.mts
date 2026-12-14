@@ -10,6 +10,7 @@ import type { AddressInfo } from "node:net";
 export interface LoggedRequest {
 	model: string;
 	tools: string[];
+	grepDescription?: string;
 	reasoningEffort: string | undefined;
 	text: string;
 }
@@ -83,6 +84,12 @@ function workerReply(body: AnyMessage, messages: AnyMessage[], tools: string[], 
 	const lastResult = hasResult ? results[results.length - 1]! : "";
 	const effort = (value: unknown) => (typeof value === "string" ? value : "-");
 
+	const scopeScript = /^scope-tools (.+)$/m.exec(delegated);
+	if (scopeScript) {
+		const calls = JSON.parse(scopeScript[1]!) as [string, Record<string, unknown>][];
+		const next = calls[results.length];
+		return next ? toolReply(...next) : textReply(JSON.stringify(results));
+	}
 	if (delegated.includes("echo-tools")) {
 		return textReply(`TOOLS=${tools.join(",")} MODEL=${body.model} EFFORT=${effort(body.reasoning_effort)}`);
 	}
@@ -159,6 +166,7 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 	const context = /context=(\w+)/.exec(initialText)?.[1] ?? "fresh";
 	const task = /task=(.+)/.exec(initialText)?.[1]?.split(/\s+then=/)[0] ?? "echo-tools";
 	const then = /then=(\w+)/.exec(initialText)?.[1] ?? "";
+	const scopes = /scopes=(\S+)/.exec(initialText)?.[1];
 	const calls = subagentCalls(segment);
 	const start = calls.find((c) => c.action === "start");
 	const startResult = start?.result;
@@ -174,6 +182,7 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 			task,
 			type,
 			context,
+			...(scopes && JSON.parse(scopes)),
 		});
 	}
 	if (!jobId) {
@@ -270,6 +279,7 @@ export async function startFixtureProvider(): Promise<FixtureProvider> {
 		requests.push({
 			model: String(body.model ?? ""),
 			tools,
+			grepDescription: (body.tools ?? []).find((t: AnyMessage) => t?.function?.name === "grep")?.function?.description,
 			reasoningEffort: typeof body.reasoning_effort === "string" ? body.reasoning_effort : undefined,
 			text,
 		});

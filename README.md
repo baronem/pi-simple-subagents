@@ -6,7 +6,7 @@ Workers run in the shared checkout in their own named session forks (`SUBAGENT: 
 
 ## Install
 
-Once the implementation is published, install or update it from GitHub:
+Install or update from GitHub:
 
 ```bash
 pi install git:github.com/baronem/pi-simple-subagents
@@ -15,7 +15,7 @@ pi update git:github.com/baronem/pi-simple-subagents
 
 For a local install, run `pi install .` from the root of the standalone `pi-simple-subagents` clone.
 
-The tool is registered only in persistent primary sessions: it is not available with `--no-session`, and workers never load this extension, so workers cannot spawn workers.
+The `subagent` tool is registered only in persistent primary sessions. It is unavailable with `--no-session` and is never registered in workers.
 
 The `research` and `full` types need [`pi-web-tools`](https://github.com/baronem/pi-web-tools) installed and enabled in Pi's package settings. Nothing is installed implicitly; if it is missing, those worker types fail with an explanatory inbox message.
 
@@ -23,14 +23,42 @@ The `research` and `full` types need [`pi-web-tools`](https://github.com/baronem
 
 One tool, four actions selected by `action`. Tool rows are compact by default; press `Ctrl+O` to expand them and see the full task, arguments, and result.
 
-| Action | Required fields | Returns |
-| --- | --- | --- |
-| `start` | `name`, `task`, `type`, `context` | `{ jobId, name, state: "running" }` |
-| `status` | — | `{ capacity, active, unread }` |
-| `result` | `jobId` | `{ jobId, name, outcome, finishedAt, message }` |
-| `cancel` | `jobId` | `{ jobId, name, state }` |
+| Action | Required fields | Optional fields | Returns |
+| --- | --- | --- | --- |
+| `start` | `name`, `task`, `type`, `context` | `readScope`, `writeScope` | `{ jobId, name, state: "running" }` |
+| `status` | — | — | `{ capacity, active, unread }` |
+| `result` | `jobId` | — | `{ jobId, name, outcome, finishedAt, message }` |
+| `cancel` | `jobId` | — | `{ jobId, name, state }` |
 
-`start` is asynchronous: it reserves one of five worker slots and returns immediately. A sixth concurrent `start` is rejected (`at_capacity`); nothing is queued. When a worker finishes, a short notice (name, job ID, outcome — never the worker's answer) goes to the primary immediately if idle, or waits until the current run ends if busy. Escape can clear a queued notice without erasing the inbox result. Use `result` to read the answer any number of times.
+### Per-job file scopes
+
+Local file access is unrestricted by default through the tools the worker type provides. On `start`, set `readScope` and/or `writeScope` to an object with exactly one non-empty `allowlist` or `denylist`, for example:
+
+```json
+{
+  "action": "start",
+  "name": "Update the parser",
+  "task": "Fix parser diagnostics and update the tests.",
+  "type": "edit",
+  "context": "fresh",
+  "readScope": { "allowlist": ["src/**", "test/**", "package.json"] },
+  "writeScope": { "denylist": ["src/generated/**"] }
+}
+```
+
+An allowlist permits only paths that match any entry; a denylist blocks paths that match any entry. Omit either rule to leave that operation unrestricted. Paths can be exact or picomatch globs, relative to the worker's working directory or absolute. Dotfiles participate in matching. Escape glob metacharacters when naming a literal file: use `"report\\(1\\).ts"` in the JSON list to match `report(1).ts`. A pattern can name a file that doesn't exist yet.
+
+Both the requested path and its resolved target must satisfy the rule, including when creating files through symlinked directories. `edit` needs both read and write permission; `write` only needs write permission.
+
+`scout` and `research` enforce read scopes; a valid write scope has no effect on either. Research web tools are unchanged. `edit` enforces both scopes. `full` rejects either scope because Bash, MCP, and codemode can bypass tool-level checks. Invalid rules are rejected before launch. The worker sees its effective rules before the task; if scope setup fails, the task is not sent and the job reports a startup failure.
+
+With a read scope, `grep` needs ripgrep in Pi's managed bin directory or on `PATH`. Directory searches skip child symlinks and search permitted files in batches as they are discovered, so reaching a limit can stop discovery early. Because ripgrep searches explicit file operands, scoped directory searches can report binary matches that stock directory searches skip. `find` and `ls` still list filenames outside the read scope.
+
+This is tool-level enforcement, not a filesystem sandbox. It does not restrict inherited history, project resources, or web tools, and does not protect against external filesystem races or hard-link aliases.
+
+### Starting jobs
+
+`start` is asynchronous: it reserves one of five worker slots and returns immediately. A sixth concurrent `start` is rejected (`at_capacity`); nothing is queued. When a worker finishes, a short notice (name, job ID, outcome — never the worker's answer) goes to the primary immediately if idle, or waits until the current run ends if busy. If there's no other work, the primary can end its turn instead of polling or repeating the delegated work, then call `result` when the completion notice arrives. Escape can clear a queued notice without erasing the inbox result. Use `result` to read the answer any number of times.
 
 Rejected actions are tool errors with a stable `{ code, message }` payload: `invalid_input`, `at_capacity`, `unknown_job`, `result_not_ready`, `inbox_unavailable`. A worker that fails or is cancelled is **not** a tool error — reading its stored `failed`/`cancelled` outcome with `result` succeeds.
 
@@ -47,13 +75,13 @@ Types describe *tools*, not difficulty or judgment. Choose the narrowest type th
 
 `context` is `fresh` (preferred; new conversation, no parent history) or `inherit` (fork including the primary's conversation up to the launch). Either way the worker gets normal project instructions (`AGENTS.md`) and skills, uses its own type's tools and its own model selection, and the primary's session is left untouched. Workers share the primary's working directory — edits are visible immediately, with no isolation or rollback on cancel, so avoid overlapping concurrent edits.
 
-These presets are tool selections, **not a sandbox**: a `full` worker can run shell commands, and any worker can read and modify whatever its tools and the host OS/user permissions allow. Review worker tasks accordingly.
+Presets select tools, not OS permissions. File scopes only narrow the filesystem tools of the worker types that support them.
 
 ### Lifecycle
 
 - Up to **5** concurrent workers. A `cancelling` worker still holds its slot until it actually stops.
 - There is **no automatic timeout**. Cancel explicitly with `cancel`; cancellation is idempotent, and cancelling a finished job just reports its outcome.
-- Interrupting the primary with Escape does not affect workers. Committing to a session switch (`/resume`, `/fork`, `/new`), navigating with `/tree`, reloading, or quitting Pi cancels the outgoing session's workers silently (records are saved; no notice wakes the new session/branch). Opening a picker and dismissing it cancels nothing.
+- Interrupting the primary with Escape does not affect workers. Committing to a session switch (`/resume`, `/fork`, `/new`), changing branches with `/tree`, reloading, or quitting Pi cancels the outgoing session's workers silently (records are saved; no notice wakes the new session/branch). Opening a picker and dismissing it cancels nothing.
 - Completed workers' transcripts remain as reopenable `SUBAGENT:` sessions in `/resume`; reopening one does not restart the job.
 
 ## Results inbox
@@ -98,7 +126,7 @@ npm run test:rpc    # isolated RPC integration checks against the installed Pi C
 npm run test:tui    # isolated TUI smoke check (drives the real TUI in a pty)
 ```
 
-`test:rpc` uses a deterministic loopback fixture provider and disposable `HOME`/agent/session/checkout directories; it never touches your live Pi profile. It verifies the four presets against real worker requests, MCP/codemode paths for `full`, model/thinking selection, cancellation (including forced process-tree cleanup), notice delivery, session-switch behaviour, and `--no-session` non-registration. Web-dependent RPC checks use the sibling `pi-web-tools` checkout or the directory set in `PI_WEB_TOOLS_DIR`.
+The scoped `grep` tests need `rg` on `PATH`. `test:rpc` uses a deterministic loopback fixture provider and disposable `HOME`/agent/session/checkout directories; it never touches your live Pi profile. It verifies the four presets against real worker requests, file-scope enforcement and startup failure without dispatch, MCP/codemode paths for `full`, model/thinking selection, cancellation (including forced process-tree cleanup), notice delivery, session-switch behavior, and `--no-session` non-registration. Web-dependent RPC checks use the sibling `pi-web-tools` checkout or the directory set in `PI_WEB_TOOLS_DIR`.
 
 ## Limitations
 

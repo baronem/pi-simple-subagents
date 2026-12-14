@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,7 @@ import { startFixtureProvider, type FixtureProvider } from "./fixtures/fixture-p
 import { createWorkerFork, type ForkDeps } from "../src/forks.ts";
 import { InboxStore } from "../src/inbox.ts";
 import { Supervisor, type SupervisorDeps } from "../src/supervisor.ts";
+import type { FilePolicy } from "../src/types.ts";
 import { resolveWebToolsEntry } from "../src/web-tools.ts";
 import { RpcWorkerAdapter, resolvePiCliPath, type WorkerHandle } from "../src/worker.ts";
 import { isAlive, listDescendants, signalPid, waitForPidsGone } from "../src/process-tree.ts";
@@ -201,6 +202,8 @@ async function directWorker(
 		modelId?: string;
 		thinking?: string;
 		plantToolCall?: boolean;
+		filePolicy?: FilePolicy;
+		workerCli?: string;
 	},
 ): Promise<{ handle: WorkerHandle; outcome: any; requestsFrom: number }> {
 	const parent = await makeParentSession(env, options.plantToolCall ?? false);
@@ -218,12 +221,13 @@ async function directWorker(
 		agentDir: env.agentDir,
 		projectTrusted: true,
 	});
-	const adapter = new RpcWorkerAdapter({ cliPath, abortTimeoutMs: 150, settleGraceMs: 400, stopTimeoutMs: 800 });
+	const adapter = new RpcWorkerAdapter({ cliPath: options.workerCli ?? cliPath, abortTimeoutMs: 150, settleGraceMs: 400, stopTimeoutMs: 800 });
 	const requestsFrom = provider.requests.length;
 	const handle = adapter.launch(
 		{
 			type: options.type,
 			task: options.task,
+			filePolicy: options.filePolicy,
 			cwd: env.cwd,
 			agentDir: env.agentDir,
 			sessionDir: env.sessionDir,
@@ -258,7 +262,7 @@ function workerRequestsSince(provider: FixtureProvider, from: number) {
 
 async function launchPrimary(
 	env: Env,
-	options: { sessionId?: string; thinking?: string; noSession?: boolean; providerId?: string; modelId?: string; extraArgs?: string[]; envExtra?: Record<string, string> } = {},
+	options: { sessionId?: string; thinking?: string; noSession?: boolean; providerId?: string; modelId?: string; extraArgs?: string[]; envExtra?: Record<string, string>; extension?: string } = {},
 ): Promise<{ client: RpcClient; sessionId: string; sessionFile: string }> {
 	const client = new RpcClient({
 		cliPath,
@@ -278,7 +282,7 @@ async function launchPrimary(
 			options.thinking ?? "minimal",
 			...(options.extraArgs ?? []),
 			"-e",
-			extensionPath,
+			options.extension ?? extensionPath,
 		],
 	});
 	await client.start();
@@ -344,6 +348,172 @@ async function main(): Promise<void> {
 		const env = await makeEnv(root, "main", provider, true);
 
 		// ---- Direct adapter preset checks ----
+		await scenario("scoped startup spike", async () => {
+			const env = await makeEnv(root, "scoped-spike", provider, false);
+			const options = { type: "scout", task: "echo-tools", filePolicy: { readScope: { allowlist: ["fixture.txt"] } } } as const;
+			const good = await directWorker(env, provider, options);
+			check("scoped tool names", JSON.stringify(workerRequestsSince(provider, good.requestsFrom)[0]?.tools.slice().sort()) === JSON.stringify(["find", "grep", "ls", "read"]), JSON.stringify(good.outcome));
+			const shim = join(env.root, "broken-guard.mjs");
+			await writeFile(shim, `process.env.PI_SIMPLE_SUBAGENTS_FILE_SCOPE = 'null';\nawait import(${JSON.stringify(cliPath)});\n`);
+			const bad = await directWorker(env, provider, { ...options, workerCli: shim });
+			check("invalid guard prevents dispatch", bad.outcome.kind === "failed" && !bad.outcome.startupFailure && /scope guard|worker-file-guard/i.test(bad.outcome.message) && workerRequestsSince(provider, bad.requestsFrom).length === 0, JSON.stringify(bad.outcome));
+			// A live worker with stock tools of the same names still cannot receive a scoped task.
+			await writeFile(shim, `
+const index = process.argv.findIndex(arg => arg.endsWith('/worker-file-guard.ts'));
+process.argv.splice(index - 1, 2);
+process.argv.splice(process.argv.indexOf('--no-builtin-tools'), 1, '--tools', 'read,grep,find,ls');
+await import(${JSON.stringify(cliPath)});
+`);
+			const stock = await directWorker(env, provider, { ...options, workerCli: shim });
+			check("live worker with stock tools cannot receive scoped task without readiness",
+				stock.outcome.kind === "failed" && /did not confirm activation/.test(stock.outcome.message) &&
+				workerRequestsSince(provider, stock.requestsFrom).length === 0, JSON.stringify(stock.outcome));
+		});
+		await scenario("scoped filesystem tools", async () => {
+			const env = await makeEnv(root, "scoped-files", provider, true);
+			const actualRg = (await execFileAsync("which", ["rg"])).stdout.trim();
+			const argvLog = join(env.root, "rg.jsonl");
+			await mkdir(join(env.agentDir, "bin"));
+			await writeFile(join(env.agentDir, "bin", "rg"), `#!${process.execPath}
+const fs = require('node:fs'), {spawnSync} = require('node:child_process');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + '\\n');
+const run = spawnSync(${JSON.stringify(actualRg)}, args, {stdio: 'inherit'});
+process.exit(run.status ?? 2);
+`, { mode: 0o755 });
+			await writeFile(join(env.cwd, "public\nline.txt"), "before\nneedle approved\nafter\nneedle again\n");
+			await writeFile(join(env.cwd, "secret.txt"), "needle SECRET BODY\n");
+			await symlink(join(env.cwd, "secret.txt"), join(env.cwd, "alias.txt"));
+			await writeFile(join(env.cwd, "file’s.txt"), "fallback secret");
+			const script = (calls: unknown[]) => "scope-tools " + JSON.stringify(calls);
+			const scout = await directWorker(env, provider, {
+				type: "scout", filePolicy: { readScope: { allowlist: ["fixture.txt", "public*.txt", "alias.txt", "file's.txt"] } },
+				task: script([
+					["read", { path: "@fixture.txt" }], ["read", { path: "alias.txt" }],
+					["find", { pattern: "secret.txt" }], ["ls", {}],
+					["grep", { pattern: "needle", glob: "./*.txt", context: 1, limit: 1 }],
+					["grep", { pattern: "needle", path: "secret.txt" }],
+					["grep", { pattern: "needle", glob: "secret.txt" }],
+					["read", { path: "file's.txt" }],
+				]),
+			});
+			assert.equal(scout.outcome.kind, "completed", JSON.stringify(scout.outcome));
+			const results: string[] = JSON.parse(scout.outcome.text);
+			check("allowed streaming read and blocked symlink read", results[0]?.includes("alpha fixture") && /Cannot read.*alias.txt.*allowlist/.test(results[1] ?? ""));
+			check("find and ls expose excluded names", results[2]?.includes("secret.txt") && results[3]?.includes("secret.txt"));
+			check("grep keeps context and limit", /:2: needle approved/.test(results[4] ?? "") && /-1- before/.test(results[4] ?? "") && /-3- after/.test(results[4] ?? "") && results[4]?.includes("1 matches limit reached"), JSON.stringify(results));
+			check("excluded direct search and empty eligible directory give ordinary no matches", results[5] === "No matches found" && results[6] === "No matches found");
+			check("read checks Pi’s alternate filename before opening content", /Cannot read.*allowlist/.test(results[7] ?? "") && !results[7]?.includes("fallback secret"), results[7]);
+			const searches = (await readFile(argvLog, "utf8")).trim().split("\n").map((row) => JSON.parse(row) as string[]).filter((args) => args.includes("--json"));
+			check("actual rg searches approved files only and never runs for empty operands", searches.length === 1 &&
+				JSON.stringify(searches[0]!.slice(searches[0]!.indexOf("--") + 2).sort()) === JSON.stringify(["./fixture.txt", "./public\nline.txt"].sort()), JSON.stringify(searches));
+			const declarations = workerRequestsSince(provider, scout.requestsFrom)[0];
+			check("scoped prompt and grep declaration reach worker", declarations?.text.includes(`File scope for this job\nRead allowlist: ["fixture.txt","public*.txt","alias.txt","file's.txt"]\nRelative patterns are based on your working directory.\n\nDelegated task:\n`) &&
+				declarations.grepDescription?.endsWith("This tool searches only files permitted by your read scope. Excluded files won’t appear in the results."));
+			const mixed = join(env.cwd, "mixed");
+			await mkdir(mixed);
+			await writeFile(join(mixed, "binary.txt"), "before\0after needle binary-only\nneedle second binary match\n");
+			await writeFile(join(mixed, "text.txt"), "before\nneedle text\nafter\n");
+			await writeFile(join(mixed, "excluded.txt"), "excluded secret\n");
+			const grepTask = script([
+				["grep", { path: "mixed", pattern: "needle text", context: 1, limit: 1 }],
+				["grep", { path: "mixed", pattern: "binary-only" }],
+				["grep", { path: "mixed/binary.txt", pattern: "binary-only" }],
+			]);
+			const scopedBinary = await directWorker(env, provider, {
+				type: "scout", task: grepTask, filePolicy: { readScope: { denylist: ["mixed/excluded.txt"] } },
+			});
+			assert.equal(scopedBinary.outcome.kind, "completed", JSON.stringify(scopedBinary.outcome));
+			const mixedSearches = (await readFile(argvLog, "utf8")).trim().split("\n").map((row) => JSON.parse(row) as string[])
+				.filter((args) => args.includes("--json")).slice(searches.length);
+			check("mixed directory rg operands exclude blocked files before content search", mixedSearches.length === 3 &&
+				mixedSearches.every((args, i) => JSON.stringify(args.slice(args.indexOf("--") + 2).sort()) ===
+					JSON.stringify(i === 2 ? [join(mixed, "binary.txt")] : ["./binary.txt", "./text.txt"])), JSON.stringify(mixedSearches));
+			const stockBinary = await directWorker(env, provider, { type: "scout", task: grepTask });
+			assert.equal(stockBinary.outcome.kind, "completed", JSON.stringify(stockBinary.outcome));
+			const scopedResults: string[] = JSON.parse(scopedBinary.outcome.text);
+			const stockResults: string[] = JSON.parse(stockBinary.outcome.text);
+			check("regular directory matches retain stock context and limit behavior", scopedResults[0] === stockResults[0] &&
+				scopedResults[0] === "text.txt-1- before\ntext.txt:2: needle text\ntext.txt-3- after", JSON.stringify({ scopedResults, stockResults }));
+			check("scoped directory grep uses ripgrep's explicit-file binary behavior", scopedResults[1]?.includes("binary.txt:1:") &&
+				scopedResults[1]?.includes("binary-only") && stockResults[1] === "No matches found", JSON.stringify({ scopedResults, stockResults }));
+			check("direct-file binary grep remains unchanged", scopedResults[2] === stockResults[2] && scopedResults[2]?.includes("binary-only"), JSON.stringify({ scopedResults, stockResults }));
+			const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aKxsAAAAASUVORK5CYII=", "base64");
+			await writeFile(join(env.cwd, "allowed.png"), png);
+			await writeFile(join(env.cwd, "denied.png"), png);
+			const images = await directWorker(env, provider, {
+				type: "scout", filePolicy: { readScope: { allowlist: ["allowed.png"] } },
+				task: script([["read", { path: "allowed.png" }], ["read", { path: "denied.png" }]]),
+			});
+			const imageResults = workerRequestsSince(provider, images.requestsFrom).at(-1)?.text;
+			check("scoped read retains Pi image handling and denies excluded images", imageResults?.includes("Read image file [image/png]") && /Cannot read.*denied.png/.test(imageResults), JSON.stringify(images.outcome));
+			if (webToolsDir) {
+				const research = await directWorker(env, provider, { type: "research", task: "echo-tools", filePolicy: { readScope: { denylist: ["secret.txt"] } } });
+				check("scoped research retains only its preset tools including web", workerRequestsSince(provider, research.requestsFrom)[0]?.tools.slice().sort().join(",") === "find,grep,ls,read,webfetch,websearch", JSON.stringify(research.outcome));
+			}
+			for (const readDenied of [false, true]) {
+				const edit = await directWorker(env, provider, {
+					type: "edit", filePolicy: readDenied ? { readScope: { denylist: ["fixture.txt"] } } : { writeScope: { allowlist: ["new/**/*.txt"] } },
+					task: script([
+						["edit", { path: "fixture.txt", edits: [{ oldText: "alpha", newText: "beta" }] }],
+						...(readDenied ? [] : [
+							["write", { path: "denied/nested/file.txt", content: "blocked" }],
+							["write", { path: "new/nested/file.txt", content: "allowed" }],
+						]),
+					]),
+				});
+				check(`edit blocked by ${readDenied ? "read" : "write"} permission before mutation`, edit.outcome.text?.includes(readDenied ? "read denylist" : "write allowlist") &&
+					(await readFile(join(env.cwd, "fixture.txt"), "utf8")) === "alpha fixture\n", JSON.stringify(edit.outcome));
+				if (!readDenied) {
+					check("denied write does not mkdir", edit.outcome.text?.includes("Cannot write") && !existsSync(join(env.cwd, "denied")));
+					check("allowed new file and nested directories", await readFile(join(env.cwd, "new/nested/file.txt"), "utf8") === "allowed");
+					check("write-only policy keeps ordinary grep", !workerRequestsSince(provider, edit.requestsFrom)[0]?.grepDescription?.includes("permitted by your read scope"));
+				}
+			}
+		});
+
+		await scenario("primary scope transport, no-op write scope, and full refusal", async () => {
+			for (const [type, scopes, expected] of [
+				["scout", { readScope: 7 }, "invalid_input"],
+				["scout", { readScope: { allowlist: ["fixture.txt"], denylist: ["file"] } }, "invalid_input"],
+				["full", { readScope: { allowlist: ["fixture.txt"] } }, "can’t enforce file scopes"],
+				["scout", { writeScope: { denylist: ["**"] } }, ""],
+			] as const) {
+				const env = await makeEnv(root, `transport-${type}-${JSON.stringify(scopes).length}`, provider, false);
+				const from = provider.requests.length;
+				const { client, sessionId } = await launchPrimary(env);
+				try {
+					await client.prompt(`delegate-primary type=${type} scopes=${JSON.stringify(scopes)} task=echo-tools`);
+					if (expected) {
+						await waitFor("scope rejection", async () => (await client.getLastAssistantText())?.includes(expected) ?? false, 6000);
+						check("coded scope rejection creates no worker or fork", workerRequestsSince(provider, from).length === 0 && (await readdir(env.sessionDir)).length === 1);
+					} else {
+						const { record } = await waitForInboxRecord(env, sessionId);
+						check("ignored write scope uses unscoped prompt", record.outcome === "completed" &&
+							workerRequestsSince(provider, from)[0]?.text.includes("Delegated task:\necho-tools") &&
+							!workerRequestsSince(provider, from)[0]?.text.includes("File scope for this job"));
+					}
+				} finally { await client.stop(); }
+			}
+		});
+
+		await scenario("guard load failure produces a readable failed outcome without dispatch", async () => {
+			const env = await makeEnv(root, "broken-guard", provider, false);
+			const copy = join(env.root, "broken-package");
+			await mkdir(copy);
+			await cp(join(repoRoot, "src"), join(copy, "src"), { recursive: true });
+			await cp(extensionPath, join(copy, "index.ts"));
+			await symlink(join(repoRoot, "node_modules"), join(copy, "node_modules"));
+			await rm(join(copy, "src", "worker-file-guard.ts"));
+			const { client, sessionId } = await launchPrimary(env, { extension: join(copy, "index.ts") });
+			const from = provider.requests.length;
+			try {
+				await client.prompt('delegate-primary type=scout scopes={"readScope":{"allowlist":["fixture.txt"]}} task=echo-tools');
+				const { record } = await waitForInboxRecord(env, sessionId);
+				check("missing guard fails closed in inbox", record.outcome === "failed" && /worker-file-guard|scope guard/.test(record.message) && workerRequestsSince(provider, from).length === 0, record.message);
+			} finally { await client.stop(); }
+		});
+
 		await scenario("direct scout preset", async () => {
 			const from = provider.requests.length;
 			const { outcome } = await directWorker(env, provider, { type: "scout", task: "echo-tools" });
@@ -817,7 +987,7 @@ async function main(): Promise<void> {
 				extraArgs: ["-e", extPath],
 			});
 			try {
-				await client.prompt("delegate-primary type=scout context=fresh task=echo-tools");
+				await client.prompt('delegate-primary type=scout context=fresh scopes={"readScope":{"allowlist":["fixture.txt"]}} task=echo-tools');
 				const { record } = await waitForInboxRecord(env, sessionId);
 				check(
 					"fallback uses primary model+thinking",
@@ -828,6 +998,8 @@ async function main(): Promise<void> {
 				);
 				const workerReqs = workerRequestsSince(provider, from).filter((r) => r.text.includes("Delegated task:"));
 				check("fallback sent exactly one task", workerReqs.length === 1, `${workerReqs.length}`);
+				check("fallback retains scoped prompt and guarded grep", workerReqs[0]?.text.includes('Read allowlist: ["fixture.txt"]') &&
+					workerReqs[0]?.grepDescription?.includes("permitted by your read scope"));
 				check(
 					"fallback worker tools unchanged",
 					workerReqs.length === 1 &&

@@ -1,4 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { SCOPE_ENV, workerPrompt } from "./file-scope.ts";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { RpcClient, getPackageDir, type JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
@@ -201,6 +204,7 @@ class RpcWorkerHandle implements WorkerHandle {
 	private readonly trackedDescendants = new Set<number>();
 	private readonly pidIdentities = new Map<number, string>();
 	private opChain: Promise<unknown> = Promise.resolve();
+	private readonly scopeReady?: { dir: string; marker: string; token: string };
 
 	constructor(spec: WorkerLaunchSpec, callbacks: WorkerCallbacks, options: RpcWorkerOptions) {
 		this.spec = spec;
@@ -228,12 +232,19 @@ class RpcWorkerHandle implements WorkerHandle {
 		});
 
 		const cliPath = options.cliPath ?? resolvePiCliPath(safePackageDir(), process.argv[1]);
+		if (spec.filePolicy) {
+			const dir = mkdtempSync(join(tmpdir(), "pss-scope-"));
+			this.scopeReady = { dir, marker: join(dir, "ready"), token: randomUUID() };
+		}
 		this.client = new RpcClient({
 			cliPath,
 			cwd: spec.cwd,
 			provider: spec.provider,
 			model: spec.modelId,
 			args: buildWorkerArgs(spec),
+			...(this.scopeReady && { env: { [SCOPE_ENV]: JSON.stringify({
+				type: spec.type, policy: spec.filePolicy, marker: this.scopeReady.marker, token: this.scopeReady.token,
+			}) } }),
 		});
 		this.client.onEvent((event) => this.handleEvent(event));
 		void this.run(cliPath);
@@ -352,6 +363,13 @@ class RpcWorkerHandle implements WorkerHandle {
 		}
 	}
 
+	private startupModelUnavailable(detail: string, error: unknown): boolean {
+		// A scoped extension error is not a model error even if a dependency's
+		// diagnostic happens to contain wording used by model selection.
+		if (this.scopeReady && /Failed to load extension/i.test(this.client.getStderr())) return false;
+		return isModelUnavailableFailure(`${detail}\n${error instanceof Error ? error.message : String(error)}`);
+	}
+
 	private async run(cliPath: string | undefined): Promise<void> {
 		try {
 			if (!cliPath) {
@@ -369,7 +387,7 @@ class RpcWorkerHandle implements WorkerHandle {
 				this.resolveStartSettled();
 				await this.reap();
 				const detail = stderrExcerpt(this.client, error instanceof Error ? error.message : String(error));
-				const unavailable = isModelUnavailableFailure(`${detail}\n${error instanceof Error ? error.message : String(error)}`);
+				const unavailable = this.startupModelUnavailable(detail, error);
 				this.finish(
 					this.cancelRequested
 						? { kind: "cancelled", message: CANCELLED_MESSAGE }
@@ -393,6 +411,18 @@ class RpcWorkerHandle implements WorkerHandle {
 			// Verify the actual selected model before prompting; never prompt a substitute.
 			try {
 				const state = await this.client.getState();
+				if (this.scopeReady) {
+					let ready = false;
+					try { ready = readFileSync(this.scopeReady.marker, "utf8") === this.scopeReady.token; } catch { /* not ready */ }
+					if (!ready) {
+						await this.reap();
+						this.finish(this.cancelRequested ? { kind: "cancelled", message: CANCELLED_MESSAGE } : {
+							kind: "failed",
+							message: `Worker failed to start: file scope guard did not confirm activation. ${stderrExcerpt(this.client, "Check the worker extension and its dependencies.")}`,
+						});
+						return;
+					}
+				}
 				const actual = state.model ? `${state.model.provider}/${state.model.id}` : undefined;
 				const expected = `${this.spec.provider}/${this.spec.modelId}`;
 				if (actual !== expected) {
@@ -412,7 +442,7 @@ class RpcWorkerHandle implements WorkerHandle {
 			} catch (error) {
 				await this.reap();
 				const detail = stderrExcerpt(this.client, error instanceof Error ? error.message : String(error));
-				const unavailable = isModelUnavailableFailure(`${detail}\n${error instanceof Error ? error.message : String(error)}`);
+				const unavailable = this.startupModelUnavailable(detail, error);
 				this.finish(
 					this.cancelRequested
 						? { kind: "cancelled", message: CANCELLED_MESSAGE }
@@ -439,7 +469,7 @@ class RpcWorkerHandle implements WorkerHandle {
 			this.promptDispatched = true;
 			try {
 				// Plain-text framing keeps slash commands / prompt templates in the task literal.
-				disposition = await this.client.prompt(`Delegated task:\n${this.spec.task}`);
+				disposition = await this.client.prompt(workerPrompt(this.spec.task, this.spec.filePolicy));
 			} catch (error) {
 				await this.reap();
 				this.finish(
@@ -481,6 +511,10 @@ class RpcWorkerHandle implements WorkerHandle {
 					? { kind: "cancelled", message: CANCELLED_MESSAGE }
 					: { kind: "failed", message: `The worker failed: ${error instanceof Error ? error.message : String(error)}` },
 			);
+		} finally {
+			if (this.scopeReady) {
+				try { rmSync(this.scopeReady.dir, { recursive: true, force: true }); } catch { /* best effort */ }
+			}
 		}
 	}
 

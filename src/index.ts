@@ -19,7 +19,7 @@ import { resolveWebToolsEntry } from "./web-tools.ts";
 
 const STATUS_KEY = "pi-simple-subagents";
 
-// Transport schema is intentionally loose (all-optional strings): verified
+// Transport fields are optional; scope values are intentionally opaque here. Verified
 // against Pi 1.10.0, a strict discriminated-union schema makes Pi reject
 // invalid calls with its own uncoded "Validation failed" text before
 // execute() runs, breaking the brief's coded { code, message } tool-error
@@ -43,7 +43,7 @@ const SubagentParams = Type.Object({
 	type: Type.Optional(
 		Type.String({
 			description:
-				'Required for start. "scout" (read/search local files; prefer when sufficient), "research" (scout plus websearch/webfetch), "edit" (scout plus write/edit, no shell or web), or "full" (read/bash/edit/write/web plus codemode and MCP; use only when no narrower type has every tool needed). Types describe tool access, not difficulty or judgment.',
+				'Required for start. "scout" (read/search local files; prefer when sufficient), "research" (scout plus websearch/webfetch), "edit" (scout plus write/edit, no shell or web), or "full" (read/bash/edit/write/web plus codemode and MCP; use only when no narrower type has every tool needed). Types describe tool access, not difficulty or judgment. A write scope has no effect for scout/research; full rejects either scope.',
 		}),
 	),
 	context: Type.Optional(
@@ -52,6 +52,12 @@ const SubagentParams = Type.Object({
 				'Required for start. "fresh" (new conversation with no parent history; prefer unless the worker needs prior conversation) or "inherit" (fork with the current conversation history).',
 		}),
 	),
+	readScope: Type.Optional(Type.Unknown({
+		description: 'Optional for start. Object with exactly one non-empty allowlist or denylist of exact paths or picomatch globs (such as src/**), relative to the worker cwd or absolute. Any entry can match. Allowlist permits only matches; denylist blocks matches. Omission leaves reads unrestricted independently of writeScope. A read scope filters grep content, not names in find or ls. For an exact path containing glob metacharacters, escape them so they match literally. For example, use "report\\\\(1\\\\).ts" in the JSON list to match the file report(1).ts.',
+	})),
+	writeScope: Type.Optional(Type.Unknown({
+		description: 'Optional for start. Same syntax as readScope, but controls writes. Omission leaves writes unrestricted independently of readScope. Edit operations require both permissions.',
+	})),
 	jobId: Type.Optional(
 		Type.String({ description: 'Required for "result" and "cancel". The job ID returned by "start".' }),
 	),
@@ -156,7 +162,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			name: "subagent",
 			label: "Subagent",
 			description:
-				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. " +
+				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. Local file access is unrestricted by default through the tools the worker type provides. " +
 				`Up to ${MAX_ACTIVE_WORKERS} jobs can occupy slots at once, including jobs that are cancelling. New jobs are rejected at capacity, not queued. ` +
 				'Use "start" with name, task, type, and context; "status" to list active workers and unread results; and "result" or "cancel" with a jobId. ' +
 				"Workers share your working directory, run in separate named session forks, and cannot spawn workers.",

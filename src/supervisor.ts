@@ -289,6 +289,7 @@ export class Supervisor {
 						provider: currentModel.provider,
 						modelId: currentModel.id,
 						task: input.task,
+						...(input.filePolicy && { filePolicy: input.filePolicy }),
 					},
 					{
 						onActivity: (update) => this.setActivity(job, update),

@@ -1,3 +1,4 @@
+import { parseFilePolicy } from "./file-scope.ts";
 import { isWorkerType } from "./presets.ts";
 import { CONTEXT_MODES, ToolError, type ContextMode, type ParsedToolInput } from "./types.ts";
 
@@ -14,7 +15,7 @@ function requiredString(input: Record<string, unknown>, field: string): string {
 }
 
 const ALLOWED_FIELDS: Record<ParsedToolInput["action"], readonly string[]> = {
-	start: ["action", "name", "task", "type", "context"],
+	start: ["action", "name", "task", "type", "context", "readScope", "writeScope"],
 	status: ["action"],
 	result: ["action", "jobId"],
 	cancel: ["action", "jobId"],
@@ -24,7 +25,7 @@ const ALLOWED_FIELDS: Record<ParsedToolInput["action"], readonly string[]> = {
  * Validate a raw `subagent` tool call into one of the four request shapes.
  * Only the exact fields for the action are allowed; anything else is
  * `invalid_input`. This strict parser is the contract boundary: the
- * transport schema in index.ts stays loose (all-optional strings) because
+ * transport schema in index.ts stays loose (including unknown scope values) because
  * Pi's own schema-validation errors are not mapped into the coded
  * `{ code, message }` tool-error shape — the parser guarantees they are.
  */
@@ -66,7 +67,8 @@ export function parseToolInput(raw: unknown): ParsedToolInput {
 					`Field "context" must be "fresh" or "inherit"; got ${JSON.stringify(contextRaw)}.`,
 				);
 			}
-			return { action: "start", name, task, type: typeRaw, context: contextRaw as ContextMode };
+			const filePolicy = parseFilePolicy(input, typeRaw);
+			return { action: "start", name, task, type: typeRaw, context: contextRaw as ContextMode, ...(filePolicy && { filePolicy }) };
 		}
 		case "status":
 			return { action: "status" };

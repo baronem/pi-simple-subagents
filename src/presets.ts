@@ -1,4 +1,5 @@
-import type { WorkerType } from "./types.ts";
+import { fileURLToPath } from "node:url";
+import type { FilePolicy, WorkerType } from "./types.ts";
 import { WORKER_TYPES } from "./types.ts";
 
 export const MAX_ACTIVE_WORKERS = 5;
@@ -34,14 +35,16 @@ export interface WorkerCliSpec {
 	projectTrusted: boolean;
 	offline?: boolean;
 	thinking: string;
+	filePolicy?: FilePolicy;
 }
 
 /**
  * CLI args for `pi --mode rpc` workers (the `--mode rpc`, `--provider`, and
  * `--model` flags are added by RpcClient; everything else goes here).
  * General extension discovery is disabled; only the explicitly resolved
- * web-tools entry (research/full) and Pi's bundled codemode/MCP (full) load.
- * This extension is never loaded in a worker, so workers cannot delegate.
+ * web-tools entry (research/full), Pi’s bundled codemode/MCP (full), and
+ * the private guard (scoped jobs) can load. The primary entry never loads
+ * in a worker, so workers cannot delegate.
  */
 export function buildWorkerArgs(spec: WorkerCliSpec): string[] {
 	const args: string[] = [
@@ -62,7 +65,11 @@ export function buildWorkerArgs(spec: WorkerCliSpec): string[] {
 	if (spec.webToolsEntry) {
 		args.push("-e", spec.webToolsEntry);
 	}
-	args.push("--tools", PRESET_TOOLS[spec.type].join(","));
+	if (spec.filePolicy) {
+		args.push("--no-builtin-tools", "-e", fileURLToPath(new URL("./worker-file-guard.ts", import.meta.url)));
+	} else {
+		args.push("--tools", PRESET_TOOLS[spec.type].join(","));
+	}
 	args.push(spec.projectTrusted ? "--approve" : "--no-approve");
 	if (spec.offline) {
 		args.push("--offline");
