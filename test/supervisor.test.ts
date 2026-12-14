@@ -163,11 +163,11 @@ async function expectCode(promise: Promise<unknown>, code: string): Promise<void
 	});
 }
 
-test("capacity is reserved synchronously: a fourth simultaneous start is at_capacity with no job", async () => {
+test("capacity is reserved synchronously: a sixth simultaneous start is at_capacity with no job", async () => {
 	const h = await makeHarness();
 	try {
 		const results: Array<{ ok: boolean; code?: string }> = [];
-		for (let i = 0; i < 5; i++) {
+		for (let i = 0; i < 7; i++) {
 			try {
 				h.supervisor.start({ ...startInput, name: `J${i}` }, h.snapshot());
 				results.push({ ok: true });
@@ -178,12 +178,12 @@ test("capacity is reserved synchronously: a fourth simultaneous start is at_capa
 		}
 		assert.deepEqual(
 			results.map((r) => r.ok),
-			[true, true, true, false, false],
+			[true, true, true, true, true, false, false],
 		);
-		assert.equal(results[3]?.code, "at_capacity");
+		assert.equal(results[5]?.code, "at_capacity");
 		const status = await h.supervisor.status();
-		assert.deepEqual(status.capacity, { limit: 3, occupied: 3, available: 0 });
-		assert.equal(status.active.length, 3);
+		assert.deepEqual(status.capacity, { limit: 5, occupied: 5, available: 0 });
+		assert.equal(status.active.length, 5);
 	} finally {
 		await h.supervisor.shutdown().catch(() => undefined);
 		await rm(h.dir, { recursive: true, force: true });
@@ -271,8 +271,8 @@ test("a crash result is readable at capacity and confirmed cleanup only releases
 	try {
 		const crashed = h.supervisor.start({ ...startInput, name: "Crashed" }, h.snapshot());
 		const running = h.supervisor.start(startInput, h.snapshot());
-		h.supervisor.start(startInput, h.snapshot());
-		await waitFor(() => h.adapter.handles.length === 3, "worker launches");
+		for (let i = 0; i < 3; i++) h.supervisor.start(startInput, h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 5, "worker launches");
 		const handle = h.adapter.handles[0]!;
 		const message = "Worker exited unexpectedly; inspect its saved session fork.";
 		handle.unexpectedExit(message);
@@ -286,7 +286,7 @@ test("a crash result is readable at capacity and confirmed cleanup only releases
 
 		handle.activity("responding"); // Buffered activity must not hide cleanup.
 		const status = await h.supervisor.status();
-		assert.deepEqual(status.capacity, { limit: 3, occupied: 3, available: 0 });
+		assert.deepEqual(status.capacity, { limit: 5, occupied: 5, available: 0 });
 		const active = status.active.find((job) => job.jobId === crashed.jobId);
 		assert.equal(active?.state, "cancelling");
 		assert.equal(active?.activity.phase, "stopping");
@@ -304,7 +304,7 @@ test("a crash result is readable at capacity and confirmed cleanup only releases
 
 		h.setMono(9000);
 		handle.fail("cleanup confirmation must not replace the published failure");
-		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 2, "slot freed after confirmation");
+		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 4, "slot freed after confirmation");
 		assert.deepEqual(await h.inbox.readAll(), { [crashed.jobId]: { ...saved, read: true } });
 		assert.deepEqual(await h.supervisor.result(crashed.jobId), result);
 		assert.equal((await h.supervisor.cancel(crashed.jobId)).state, "failed");

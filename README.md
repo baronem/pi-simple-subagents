@@ -30,7 +30,7 @@ One tool, four actions selected by `action`. Tool rows are compact by default; p
 | `result` | `jobId` | `{ jobId, name, outcome, finishedAt, message }` |
 | `cancel` | `jobId` | `{ jobId, name, state }` |
 
-`start` is asynchronous: it reserves one of three worker slots and returns immediately. A fourth concurrent `start` is rejected (`at_capacity`); nothing is queued. When a worker finishes, a short notice (name, job ID, outcome — never the worker's answer) goes to the primary immediately if idle, or waits until the current run ends if busy. Escape can clear a queued notice without erasing the inbox result. Use `result` to read the answer any number of times.
+`start` is asynchronous: it reserves one of five worker slots and returns immediately. A sixth concurrent `start` is rejected (`at_capacity`); nothing is queued. When a worker finishes, a short notice (name, job ID, outcome — never the worker's answer) goes to the primary immediately if idle, or waits until the current run ends if busy. Escape can clear a queued notice without erasing the inbox result. Use `result` to read the answer any number of times.
 
 Rejected actions are tool errors with a stable `{ code, message }` payload: `invalid_input`, `at_capacity`, `unknown_job`, `result_not_ready`, `inbox_unavailable`. A worker that fails or is cancelled is **not** a tool error — reading its stored `failed`/`cancelled` outcome with `result` succeeds.
 
@@ -51,7 +51,7 @@ These presets are tool selections, **not a sandbox**: a `full` worker can run sh
 
 ### Lifecycle
 
-- Up to **3** concurrent workers. A `cancelling` worker still holds its slot until it actually stops.
+- Up to **5** concurrent workers. A `cancelling` worker still holds its slot until it actually stops.
 - There is **no automatic timeout**. Cancel explicitly with `cancel`; cancellation is idempotent, and cancelling a finished job just reports its outcome.
 - Interrupting the primary with Escape does not affect workers. Committing to a session switch (`/resume`, `/fork`, `/new`), navigating with `/tree`, reloading, or quitting Pi cancels the outgoing session's workers silently (records are saved; no notice wakes the new session/branch). Opening a picker and dismissing it cancels nothing.
 - Completed workers' transcripts remain as reopenable `SUBAGENT:` sessions in `/resume`; reopening one does not restart the job.

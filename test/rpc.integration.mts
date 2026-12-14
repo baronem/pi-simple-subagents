@@ -672,20 +672,20 @@ async function main(): Promise<void> {
 			}
 		});
 
-		await scenario("primary capacity: fourth start is at_capacity (via fixture machine)", async () => {
+		await scenario("primary capacity: sixth start is at_capacity (via fixture machine)", async () => {
 			await writeSubagentSettings(env, undefined);
 			const { client, sessionId, sessionFile } = await launchPrimary(env, { sessionId: "p8", thinking: "low" });
 			try {
 				await client.prompt("delegate-primary type=scout context=fresh task=bash-gate then=capacity");
 				await waitFor("capacity result", async () => (await readFile(sessionFile, "utf8").catch(() => "")).includes("PRIMARY_CAPACITY"));
 				const text = await readFile(sessionFile, "utf8");
-				check("fourth start at_capacity payload", text.includes("at_capacity"), "");
-				// Cleanup: stopping the primary must cancel the three running bash-gate workers.
+				check("sixth start at_capacity payload", text.includes("at_capacity"), "");
+				// Cleanup: stopping the primary must cancel all five running workers.
 				await client.stop().catch(() => undefined);
 				await waitFor("capacity workers cancelled in inbox", async () => {
 					try {
 						const data = await readJson(inboxPath(env, sessionId));
-						return Object.values<any>(data).filter((r) => r.outcome === "cancelled").length >= 3;
+						return Object.values<any>(data).filter((r) => r.outcome === "cancelled").length === 5;
 					} catch {
 						return false;
 					}

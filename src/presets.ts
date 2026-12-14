@@ -1,7 +1,7 @@
 import type { WorkerType } from "./types.ts";
 import { WORKER_TYPES } from "./types.ts";
 
-export const MAX_ACTIVE_WORKERS = 3;
+export const MAX_ACTIVE_WORKERS = 5;
 
 /**
  * Fixed tool allowlists per worker type. These are presets, not sandboxes:

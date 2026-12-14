@@ -61,13 +61,13 @@ test("subagent result expansion shows full start, cancel, and status payloads", 
 	const start = { jobId: "job", name: "worker", state: "running" };
 	const cancel = { ...start, state: "cancelling" };
 	const status = {
-		capacity: { limit: 3, occupied: 1, available: 2 },
+		capacity: { limit: 5, occupied: 1, available: 4 },
 		active: [{ ...start, activity: { phase: "tool", tool: "read", elapsedSeconds: 9 } }],
 		unread: [{ jobId: "older", name: "finished worker", outcome: "completed" }],
 	};
 	assert.equal(result(JSON.stringify(start), false), "✓ worker (job) running");
 	assert.equal(result(JSON.stringify(cancel), false), "✓ worker (job) cancelling");
-	assert.equal(result(JSON.stringify(status), false), "workers 1/3 active, 1 unread");
+	assert.equal(result(JSON.stringify(status), false), "workers 1/5 active, 1 unread");
 	for (const payload of [start, cancel, status]) {
 		assert.deepEqual(JSON.parse(result(JSON.stringify(payload), true)), payload);
 	}

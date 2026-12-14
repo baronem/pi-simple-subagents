@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { MAX_ACTIVE_WORKERS, PRESET_TOOLS, buildWorkerArgs, type WorkerCliSpec } from "../src/presets.ts";
 
 test("preset tool lists match the brief exactly", () => {
-	assert.equal(MAX_ACTIVE_WORKERS, 3);
+	assert.equal(MAX_ACTIVE_WORKERS, 5);
 	assert.deepEqual(PRESET_TOOLS.scout, ["read", "grep", "find", "ls"]);
 	assert.deepEqual(PRESET_TOOLS.research, ["read", "grep", "find", "ls", "websearch", "webfetch"]);
 	assert.deepEqual(PRESET_TOOLS.edit, ["read", "grep", "find", "ls", "write", "edit"]);

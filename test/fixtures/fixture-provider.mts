@@ -198,7 +198,7 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 	}
 	if (then === "capacity") {
 		const starts = calls.filter((c) => c.action === "start").length;
-		if (starts < 4) {
+		if (starts < 6) {
 			return toolReply("subagent", {
 				action: "start",
 				name: `Fixture ${type} ${starts + 1}`,

@@ -120,7 +120,7 @@ export function formatStatusWidget(
 }
 
 /**
- * Per-primary-session supervisor: owns active jobs (capacity 3), terminal
+ * Per-primary-session supervisor: owns active jobs, terminal
  * transitions, inbox persistence before notice delivery, and navigation
  * generation invalidation. A `cancelling` job still occupies its slot.
  */
@@ -504,7 +504,7 @@ export class Supervisor {
 		if (job && !this.terminalJobs.has(jobId)) {
 			throw new ToolError(
 				"result_not_ready",
-				`Subagent "${job.name}" (${jobId}) has not finished yet (state: ${job.state}). Wait for its completion notice, or use status to check on it.`,
+				`Subagent "${job.name}" (${jobId}) has not finished yet (state: ${job.state}). If there’s nothing else useful to do, end your turn. Collect the result after the completion notice.`,
 			);
 		}
 		const record = await this.deps.inbox.markRead(jobId);

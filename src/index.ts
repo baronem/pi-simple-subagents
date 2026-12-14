@@ -10,6 +10,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { createWorkerFork } from "./forks.ts";
 import { InboxStore, inboxFilePath } from "./inbox.ts";
+import { MAX_ACTIVE_WORKERS } from "./presets.ts";
 import { isThinkingLevel, ToolError, type ThinkingLevel } from "./types.ts";
 import { parseToolInput } from "./validate.ts";
 import { Supervisor, type DispatchSnapshot } from "./supervisor.ts";
@@ -155,16 +156,16 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			name: "subagent",
 			label: "Subagent",
 			description:
-				"Delegate a one-shot task to a background worker (up to 3 at once), or inspect/collect/cancel workers. " +
-				'Use action "start" with name, task, type (scout|research|edit|full), and context (fresh|inherit) to launch; ' +
-				'"status" to list active workers and unread results; "result" with jobId to read a finished result; ' +
-				'"cancel" with jobId to stop a worker. Workers share this working directory, run in their own named session forks, and cannot spawn workers.',
-			promptSnippet: "Delegate one-shot background tasks to worker agents, or check/collect/cancel them",
+				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. " +
+				`Up to ${MAX_ACTIVE_WORKERS} jobs can occupy slots at once, including jobs that are cancelling. New jobs are rejected at capacity, not queued. ` +
+				'Use "start" with name, task, type, and context; "status" to list active workers and unread results; and "result" or "cancel" with a jobId. ' +
+				"Workers share your working directory, run in separate named session forks, and cannot spawn workers.",
+			promptSnippet: "Delegate one-shot tasks to background workers and collect their results.",
 			promptGuidelines: [
-				"Use subagent when a scoped task can run in the background without blocking you; delegation is optional.",
-				"Choose the narrowest subagent type that has the tools the task needs and prefer scout and fresh when they are sufficient; subagent types describe tool access, not difficulty or judgment.",
-				"Workers started with subagent share the working directory and cannot spawn their own workers, so avoid assigning overlapping edits to concurrent workers.",
-				"Collect any subagent results your answer depends on with subagent result before treating the task as done; there is no wait operation.",
+				"Use subagents when the user explicitly asks you to. Otherwise, delegation is optional. Consider it when parallel work would be more efficient, when it would save context, or when you can start work now that you’ll need later. For example, delegate a narrow question that takes a lot of reading to answer, or ask a worker to synthesize a large amount of material into a concise report. These are examples, not limits.",
+				"Choose the narrowest worker type with the tools the task needs. Prefer scout when its tools are sufficient and fresh unless the worker needs the prior conversation. Types describe tool access, not reasoning ability.",
+				"Workers share your working directory. Avoid giving concurrent workers overlapping edits.",
+				"After start, continue any useful work you can do independently. If your next step depends on a worker and there’s nothing else useful to do, end your turn without claiming the task is complete. The completion notice starts a follow-up turn; call result then. Don’t poll status or result, or use sleep to wait.",
 			],
 			parameters: SubagentParams,
 			execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
@@ -304,7 +305,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 						const active = Array.isArray(parsed.active) ? parsed.active.length : 0;
 						const unread = Array.isArray(parsed.unread) ? parsed.unread.length : 0;
 						return new Text(
-							theme.fg("muted", `workers ${String(capacity.occupied ?? active)}/${String(capacity.limit ?? 3)} active, ${unread} unread`),
+							theme.fg("muted", `workers ${String(capacity.occupied ?? active)}/${String(capacity.limit ?? MAX_ACTIVE_WORKERS)} active, ${unread} unread`),
 							0,
 							0,
 						);
