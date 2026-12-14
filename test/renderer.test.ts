@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import simpleSubagents from "../src/index.ts";
+import simpleSubagents from "../index.ts";
 
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
 type RenderCall = NonNullable<Tool["renderCall"]>;

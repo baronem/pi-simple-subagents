@@ -26,7 +26,7 @@ import { isAlive, listDescendants, signalPid, waitForPidsGone } from "../src/pro
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..");
-const extensionPath = join(repoRoot, "src", "index.ts");
+const extensionPath = join(repoRoot, "index.ts");
 const mcpFixturePath = join(here, "fixtures", "fixture-mcp.mjs");
 const cliPath = resolvePiCliPath(getPackageDir(), process.argv[1]);
 assert.ok(cliPath, "could not resolve Pi CLI path");

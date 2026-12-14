@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXTENSION = ROOT / "src" / "index.ts"
+EXTENSION = ROOT / "index.ts"
 WEB_TOOLS = ROOT.parent / "pi-web-tools"
 
 checks = 0
