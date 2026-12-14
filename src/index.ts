@@ -165,7 +165,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 				"Use subagents when the user explicitly asks you to. Otherwise, delegation is optional. Consider it when parallel work would be more efficient, when it would save context, or when you can start work now that you’ll need later. For example, delegate a narrow question that takes a lot of reading to answer, or ask a worker to synthesize a large amount of material into a concise report. These are examples, not limits.",
 				"Choose the narrowest worker type with the tools the task needs. Prefer scout when its tools are sufficient and fresh unless the worker needs the prior conversation. Types describe tool access, not reasoning ability.",
 				"Workers share your working directory. Avoid giving concurrent workers overlapping edits.",
-				"After start, continue any useful work you can do independently. If your next step depends on a worker and there’s nothing else useful to do, end your turn without claiming the task is complete. The completion notice starts a follow-up turn; call result then. Don’t poll status or result, or use sleep to wait.",
+				"Once you hand off a task with `start`, let the subagent do that work rather than doing it yourself. You can continue with other work, but don’t look for work just to fill the time. If there’s nothing else to do, end your turn without claiming the task is complete. When the completion notice arrives, call `result`. Don’t poll `status` or `result`, or use `sleep` to wait.",
 			],
 			parameters: SubagentParams,
 			execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
