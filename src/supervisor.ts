@@ -11,7 +11,7 @@ import {
 	type ActivityPhase,
 	type ContextMode,
 	type Outcome,
-	type ParsedToolInput,
+	type StartJobInput,
 	type SelectedModel,
 	type WorkerType,
 } from "./types.ts";
@@ -124,6 +124,8 @@ export function formatStatusWidget(
  * transitions, inbox persistence before notice delivery, and navigation
  * generation invalidation. A `cancelling` job still occupies its slot.
  */
+export type StartResult = { jobs: Array<{ jobId: string; name: string; state: "running" }> };
+
 export class Supervisor {
 	private readonly deps: Required<
 		Pick<SupervisorDeps, "loadSettings" | "nowWall" | "nowMono" | "makeJobId" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">
@@ -148,10 +150,10 @@ export class Supervisor {
 		};
 	}
 
-	private newJobId(): string {
+	private newJobId(preparedIds: ReadonlySet<string>): string {
 		for (let attempt = 0; attempt < 100; attempt++) {
 			const jobId = this.deps.makeJobId();
-			if (!this.active.has(jobId) && !this.terminalJobs.has(jobId)) return jobId;
+			if (!this.active.has(jobId) && !this.terminalJobs.has(jobId) && !preparedIds.has(jobId)) return jobId;
 		}
 		throw new ToolError("invalid_input", "Could not allocate a unique job ID.");
 	}
@@ -161,26 +163,34 @@ export class Supervisor {
 	 * before it), so simultaneous starts cannot oversubscribe capacity.
 	 * The worker launches asynchronously; later failures land in the inbox.
 	 */
-	start(
-		input: Extract<ParsedToolInput, { action: "start" }>,
-		snapshot: DispatchSnapshot,
-	): { jobId: string; name: string; state: "running" } {
+	start(entries: readonly StartJobInput[], snapshot: DispatchSnapshot): StartResult {
 		if (this.disposed) {
 			throw new ToolError("invalid_input", "This session is shutting down; workers can no longer be started in it.");
 		}
-		if (this.active.size >= MAX_ACTIVE_WORKERS) {
-			throw new ToolError(
-				"at_capacity",
-				`All ${MAX_ACTIVE_WORKERS} worker slots are occupied. Try again when a worker finishes, or cancel one first.`,
-			);
+		const available = MAX_ACTIVE_WORKERS - this.active.size;
+		if (entries.length > available) {
+			throw new ToolError("at_capacity", `Requested ${entries.length} worker slots; ${available} available.`);
 		}
-		const jobId = this.newJobId();
+		const preparedIds = new Set<string>();
+		const prepared = entries.map((entry) => {
+			const jobId = this.newJobId(preparedIds);
+			preparedIds.add(jobId);
+			return { entry, job: this.prepareJob(entry, jobId) };
+		});
+		const jobs = prepared.map(({ job: { jobId, name } }) => ({ jobId, name, state: "running" as const }));
+		for (const { job } of prepared) this.active.set(job.jobId, job);
+		this.refreshWidget();
+		for (const { job, entry } of prepared) void this.launch(job, entry, snapshot);
+		return { jobs };
+	}
+
+	private prepareJob(input: StartJobInput, jobId: string): Job {
 		const nowMono = this.deps.nowMono();
 		let resolveTerminal!: () => void;
 		const terminalPromise = new Promise<void>((resolve) => {
 			resolveTerminal = resolve;
 		});
-		const job: Job = {
+		return {
 			jobId,
 			name: input.name,
 			type: input.type,
@@ -201,15 +211,11 @@ export class Supervisor {
 			terminalPromise,
 			resolveTerminal,
 		};
-		this.active.set(jobId, job);
-		this.refreshWidget();
-		void this.launch(job, input, snapshot);
-		return { jobId, name: input.name, state: "running" };
 	}
 
 	private async launch(
 		job: Job,
-		input: Extract<ParsedToolInput, { action: "start" }>,
+		input: StartJobInput,
 		snapshot: DispatchSnapshot,
 	): Promise<void> {
 		try {

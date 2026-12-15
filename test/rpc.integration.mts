@@ -474,8 +474,8 @@ process.exit(run.status ?? 2);
 
 		await scenario("primary scope transport, no-op write scope, and full refusal", async () => {
 			for (const [type, scopes, expected] of [
-				["scout", { readScope: 7 }, "invalid_input"],
-				["scout", { readScope: { allowlist: ["fixture.txt"], denylist: ["file"] } }, "invalid_input"],
+				["scout", { readScope: { allowlist: "fixture.txt" } }, "structural"],
+				["scout", { readScope: { allowlist: ["fixture.txt"], denylist: ["file"] } }, "structural"],
 				["full", { readScope: { allowlist: ["fixture.txt"] } }, "can’t enforce file scopes"],
 				["scout", { writeScope: { denylist: ["**"] } }, ""],
 			] as const) {
@@ -485,8 +485,11 @@ process.exit(run.status ?? 2);
 				try {
 					await client.prompt(`delegate-primary type=${type} scopes=${JSON.stringify(scopes)} task=echo-tools`);
 					if (expected) {
-						await waitFor("scope rejection", async () => (await client.getLastAssistantText())?.includes(expected) ?? false, 6000);
-						check("coded scope rejection creates no worker or fork", workerRequestsSince(provider, from).length === 0 && (await readdir(env.sessionDir)).length === 1);
+						await waitFor("scope rejection in provider tool result", () => provider.requests.slice(from).some((r) =>
+							r.tools.includes("subagent") && r.toolResults.some((text) => expected === "structural"
+								? /^Invalid subagent arguments at \/jobs\/0\/readScope\b/.test(text)
+								: text.startsWith('{"code":"invalid_input",') && text.includes(expected))), 6000);
+						check("scope rejection creates no worker or fork", workerRequestsSince(provider, from).length === 0 && (await readdir(env.sessionDir)).length === 1);
 					} else {
 						const { record } = await waitForInboxRecord(env, sessionId);
 						check("ignored write scope uses unscoped prompt", record.outcome === "completed" &&
@@ -744,6 +747,73 @@ process.exit(run.status ?? 2);
 				const forkInfo = listed.find((s) => s.name === "SUBAGENT: Fixture scout");
 				check("worker fork named and parent-linked", Boolean(forkInfo && forkInfo.parentSessionPath === sessionFile), JSON.stringify(forkInfo ?? null));
 				void jobId;
+			} finally {
+				await client.stop().catch(() => undefined);
+			}
+		});
+
+		await scenario("batch validation and independent inherited forks", async () => {
+			const { client, sessionFile } = await launchPrimary(env, { sessionId: "batch" });
+			try {
+				const declarationFrom = provider.requests.length;
+				const scopes = '{"readScope":{"allowlist":["fixture.txt"]},"writeScope":{"denylist":["private.txt"]}}';
+				for (const [then, path] of [["badbatch", "/jobs/1"], ["nullscope", "/jobs/1/readScope"]]) {
+					const from = provider.requests.length;
+					await client.prompt(`delegate-primary type=edit scopes=${scopes} then=${then}`);
+					await waitFor("structural batch error in provider tool result", () => provider.requests.slice(from).some((r) =>
+						r.tools.includes("subagent") && r.toolResults.some((text) => text.startsWith(`Invalid subagent arguments at ${path}:`))));
+					const messages = (await readFile(sessionFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line).message);
+					const error = messages.reverse().find((message) => message?.role === "toolResult" && message.toolName === "subagent");
+					assert.equal(error?.isError, true);
+					check(`${then} launches neither worker`, workerRequestsSince(provider, from).length === 0 &&
+						(await SessionManager.list(env.cwd, env.sessionDir)).every((s) => s.parentSessionPath !== sessionFile));
+				}
+
+				const schema = provider.requests.slice(declarationFrom).find((r) => r.subagentParameters)?.subagentParameters;
+				assert.ok(schema);
+				assert.equal(schema.type, "object");
+				assert.equal(schema.additionalProperties, false);
+				assert.deepEqual(schema.required, ["action"]);
+				assert.deepEqual(schema.properties.action.anyOf.map((entry: { const: string }) => entry.const), ["start", "status", "result", "cancel"]);
+				assert.equal(schema.properties.jobId.minLength, 1);
+				const jobs = schema.properties.jobs;
+				assert.deepEqual([jobs.type, jobs.minItems, jobs.maxItems], ["array", 1, 5]);
+				assert.equal(jobs.items.type, "object");
+				assert.equal(jobs.items.additionalProperties, false);
+				assert.deepEqual(jobs.items.required.slice().sort(), ["context", "name", "task", "type"]);
+				const properties = jobs.items.properties;
+				for (const key of ["name", "task"]) {
+					assert.deepEqual([properties[key].type, properties[key].minLength], ["string", 1]);
+				}
+				assert.deepEqual(properties.type.anyOf.map((entry: { const: string }) => entry.const), ["scout", "research", "edit", "full"]);
+				assert.deepEqual(properties.context.anyOf.map((entry: { const: string }) => entry.const), ["fresh", "inherit"]);
+				for (const field of ["readScope", "writeScope"]) {
+					assert.deepEqual(properties[field].anyOf, ["allowlist", "denylist"].map((key) => ({
+						type: "object", additionalProperties: false, required: [key],
+						properties: { [key]: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } } },
+					})));
+				}
+
+				check("provider receives the typed subagent declaration", true);
+
+				const from = provider.requests.length;
+				await client.prompt(`delegate-primary type=edit context=inherit marker=common-batch-marker scopes=${scopes} then=batch`);
+				await waitFor("both scoped worker fixtures", () => ["batch-first-task", "batch-second-task"].every((tag) =>
+					workerRequestsSince(provider, from).some((r) => r.text.includes(`Delegated task:\necho-tools ${tag}`) &&
+						r.text.includes('Read allowlist: ["fixture.txt"]\nWrite denylist: ["private.txt"]'))));
+				const forks = (await SessionManager.list(env.cwd, env.sessionDir)).filter((s) => s.parentSessionPath === sessionFile);
+				assert.equal(forks.length, 2);
+				assert.equal(new Set(forks.map((s) => s.id)).size, 2);
+				assert.equal(new Set(forks.map((s) => s.path)).size, 2);
+				for (const [name, own, sibling] of [["first", "batch-first-task", "batch-second-task"], ["second", "batch-second-task", "batch-first-task"]] as const) {
+					const fork = forks.find((s) => s.name === `SUBAGENT: Batch ${name}`);
+					assert.ok(fork);
+					const history = await readFile(fork.path, "utf8");
+					assert.ok(history.includes("common-batch-marker"));
+					assert.ok(!history.includes(sibling));
+					assert.ok(provider.requests.some((r) => r.text.includes(`echo-tools ${own}`) && r.text.includes("common-batch-marker")));
+				}
+				check("batch forks are distinct and inherit the same pre-call history", true);
 			} finally {
 				await client.stop().catch(() => undefined);
 			}
@@ -1100,8 +1170,8 @@ process.exit(run.status ?? 2);
 				cleanupConfirmTimeoutMs: 300,
 			});
 			try {
-				const { jobId } = supervisor.start(
-					{ action: "start", name: "Crash fixture", type: "scout", context: "fresh", task: "read-fixture crash-after-read" },
+				const started = supervisor.start(
+					[{ name: "Crash fixture", type: "scout", context: "fresh", task: "read-fixture crash-after-read" }],
 					{
 						cwd: crashEnv.cwd,
 						agentDir: crashEnv.agentDir,
@@ -1115,6 +1185,7 @@ process.exit(run.status ?? 2);
 						defaultThinkingFor: () => "low",
 					},
 				);
+				const { jobId } = started.jobs[0]!;
 				await waitFor("second worker turn blocked on fixture provider", () => provider.requests.some(
 					(r) => r.text.includes("crash-after-read") && r.text.includes("alpha fixture"),
 				), 15000);

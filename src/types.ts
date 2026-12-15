@@ -83,8 +83,10 @@ export interface FilePolicy {
 	readonly writeScope?: FileRule;
 }
 
+export type StartJobInput = { name: string; task: string; type: WorkerType; context: ContextMode; filePolicy?: FilePolicy };
+
 export type ParsedToolInput =
-	| { action: "start"; name: string; task: string; type: WorkerType; context: ContextMode; filePolicy?: FilePolicy }
+	| { action: "start"; jobs: StartJobInput[] }
 	| { action: "status" }
 	| { action: "result"; jobId: string }
 	| { action: "cancel"; jobId: string };

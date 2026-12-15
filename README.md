@@ -25,30 +25,32 @@ One tool, four actions selected by `action`. Tool rows are compact by default; p
 
 | Action | Required fields | Optional fields | Returns |
 | --- | --- | --- | --- |
-| `start` | `name`, `task`, `type`, `context` | `readScope`, `writeScope` | `{ jobId, name, state: "running" }` |
+| `start` | `jobs` (1–5 entries) | — | `{ jobs: [{ jobId, name, state: "running" }, ...] }` |
 | `status` | — | — | `{ capacity, active, unread }` |
 | `result` | `jobId` | — | `{ jobId, name, outcome, finishedAt, message }` |
 | `cancel` | `jobId` | — | `{ jobId, name, state }` |
 
 ### Per-job file scopes
 
-Local file access is unrestricted by default through the tools the worker type provides. On `start`, set `readScope` and/or `writeScope` to an object with exactly one non-empty `allowlist` or `denylist`, for example:
+Local file access is unrestricted by default through the tools the worker type provides. In each `jobs` entry, set `readScope` and/or `writeScope` to an object with exactly one non-empty `allowlist` or `denylist`, for example:
 
 ```json
 {
   "action": "start",
-  "name": "Update the parser",
-  "task": "Fix parser diagnostics and update the tests.",
-  "type": "edit",
-  "context": "fresh",
-  "readScope": { "allowlist": ["src/**", "test/**", "package.json"] },
-  "writeScope": { "denylist": ["src/generated/**"] }
+  "jobs": [{
+    "name": "Update the parser",
+    "task": "Fix parser diagnostics and update the tests.",
+    "type": "edit",
+    "context": "fresh",
+    "readScope": { "allowlist": ["src/**", "test/**", "package.json"] },
+    "writeScope": { "denylist": ["src/generated/**"] }
+  }]
 }
 ```
 
 An allowlist permits only paths that match any entry; a denylist blocks paths that match any entry. Omit either rule to leave that operation unrestricted. Paths can be exact or picomatch globs, relative to the worker's working directory or absolute. Dotfiles participate in matching. Escape glob metacharacters when naming a literal file: use `"report\\(1\\).ts"` in the JSON list to match `report(1).ts`. A pattern can name a file that doesn't exist yet.
 
-Both the requested path and its resolved target must satisfy the rule, including when creating files through symlinked directories. `edit` needs both read and write permission; `write` only needs write permission.
+Both the requested path and its resolved target must satisfy the rule, including when creating files through symlinked directories. The `edit` tool checks both scopes if set; the `write` tool checks only `writeScope` if set.
 
 `scout` and `research` enforce read scopes; a valid write scope has no effect on either. Research web tools are unchanged. `edit` enforces both scopes. `full` rejects either scope because Bash, MCP, and codemode can bypass tool-level checks. Invalid rules are rejected before launch. The worker sees its effective rules before the task; if scope setup fails, the task is not sent and the job reports a startup failure.
 
@@ -58,9 +60,21 @@ This is tool-level enforcement, not a filesystem sandbox. It does not restrict i
 
 ### Starting jobs
 
-`start` is asynchronous: it reserves one of five worker slots and returns immediately. A sixth concurrent `start` is rejected (`at_capacity`); nothing is queued. When a worker finishes, a short notice (name, job ID, outcome — never the worker's answer) goes to the primary immediately if idle, or waits until the current run ends if busy. If there's no other work, the primary can end its turn instead of polling or repeating the delegated work, then call `result` when the completion notice arrives. Escape can clear a queued notice without erasing the inbox result. Use `result` to read the answer any number of times.
+Use `jobs` even for one worker. Each entry requires `name`, `task`, `type`, and `context`. Batch independent tasks and avoid overlapping edits.
 
-Rejected actions are tool errors with a stable `{ code, message }` payload: `invalid_input`, `at_capacity`, `unknown_job`, `result_not_ready`, `inbox_unavailable`. A worker that fails or is cancelled is **not** a tool error — reading its stored `failed`/`cancelled` outcome with `result` succeeds.
+```json
+{
+  "action": "start",
+  "jobs": [
+    { "name": "Trace parser errors", "task": "Find where parser errors are formatted.", "type": "scout", "context": "fresh" },
+    { "name": "Review parser tests", "task": "Identify gaps in parser test coverage.", "type": "scout", "context": "fresh" }
+  ]
+}
+```
+
+Admission is all-or-nothing: malformed arguments, invalid action inputs, or insufficient capacity start no jobs. Nothing is queued. An accepted batch returns one ID per job in input order without waiting for startup. `running` means accepted; startup failures are reported per job and don't stop siblings. Each `inherit` job gets its own fork from the same pre-call history. When a worker finishes, a short notice (name, job ID, outcome — never the worker's answer) goes to the primary immediately if idle, or waits until the current run ends if busy. If there's no other work, the primary can end its turn instead of polling or repeating the delegated work, then call `result` when the completion notice arrives. Escape can clear a queued notice without erasing the inbox result. Use `result` to read the answer any number of times.
+
+Malformed arguments are rejected by tool validation before the extension dispatches the action; no coded envelope is promised for those errors. Structurally valid calls rejected by the extension return a stable `{ code, message }` payload: `invalid_input`, `at_capacity`, `unknown_job`, `result_not_ready`, `inbox_unavailable`. A worker that fails or is cancelled is **not** a tool error — reading its stored `failed`/`cancelled` outcome with `result` succeeds.
 
 ### Worker types
 

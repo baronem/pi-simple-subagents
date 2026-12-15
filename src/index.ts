@@ -7,7 +7,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { SubagentParams, prepareSubagentArguments } from "./tool-schema.ts";
 import { createWorkerFork } from "./forks.ts";
 import { InboxStore, inboxFilePath } from "./inbox.ts";
 import { MAX_ACTIVE_WORKERS } from "./presets.ts";
@@ -18,50 +18,6 @@ import { RpcWorkerAdapter } from "./worker.ts";
 import { resolveWebToolsEntry } from "./web-tools.ts";
 
 const STATUS_KEY = "pi-simple-subagents";
-
-// Transport fields are optional; scope values are intentionally opaque here. Verified
-// against Pi 1.10.0, a strict discriminated-union schema makes Pi reject
-// invalid calls with its own uncoded "Validation failed" text before
-// execute() runs, breaking the brief's coded { code, message } tool-error
-// contract. The strict discriminated parser in validate.ts is therefore the
-// boundary that enforces the exact per-action fields with coded errors.
-const SubagentParams = Type.Object({
-	action: Type.Optional(
-		Type.String({
-			description: 'Required. One of "start", "status", "result", or "cancel".',
-		}),
-	),
-	name: Type.Optional(
-		Type.String({
-			description:
-				'Required for start. Short descriptive task title. The worker session is named "SUBAGENT: <name>".',
-		}),
-	),
-	task: Type.Optional(
-		Type.String({ description: "Required for start. The instructions for the worker." }),
-	),
-	type: Type.Optional(
-		Type.String({
-			description:
-				'Required for start. "scout" (read/search local files; prefer when sufficient), "research" (scout plus websearch/webfetch), "edit" (scout plus write/edit, no shell or web), or "full" (read/bash/edit/write/web plus codemode and MCP; use only when no narrower type has every tool needed). Types describe tool access, not difficulty or judgment. A write scope has no effect for scout/research; full rejects either scope.',
-		}),
-	),
-	context: Type.Optional(
-		Type.String({
-			description:
-				'Required for start. "fresh" (new conversation with no parent history; prefer unless the worker needs prior conversation) or "inherit" (fork with the current conversation history).',
-		}),
-	),
-	readScope: Type.Optional(Type.Unknown({
-		description: 'Optional for start. Object with exactly one non-empty allowlist or denylist of exact paths or picomatch globs (such as src/**), relative to the worker cwd or absolute. Any entry can match. Allowlist permits only matches; denylist blocks matches. Omission leaves reads unrestricted independently of writeScope. A read scope filters grep content, not names in find or ls. For an exact path containing glob metacharacters, escape them so they match literally. For example, use "report\\\\(1\\\\).ts" in the JSON list to match the file report(1).ts.',
-	})),
-	writeScope: Type.Optional(Type.Unknown({
-		description: 'Optional for start. Same syntax as readScope, but controls writes. Omission leaves writes unrestricted independently of readScope. Edit operations require both permissions.',
-	})),
-	jobId: Type.Optional(
-		Type.String({ description: 'Required for "result" and "cancel". The job ID returned by "start".' }),
-	),
-});
 
 type ErrorDetails = { code: string; message: string };
 
@@ -162,9 +118,9 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			name: "subagent",
 			label: "Subagent",
 			description:
-				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. Local file access is unrestricted by default through the tools the worker type provides. " +
+				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. " +
 				`Up to ${MAX_ACTIVE_WORKERS} jobs can occupy slots at once, including jobs that are cancelling. New jobs are rejected at capacity, not queued. ` +
-				'Use "start" with name, task, type, and context; "status" to list active workers and unread results; and "result" or "cancel" with a jobId. ' +
+				'Use "start" with jobs even for one worker, e.g. {"action":"start","jobs":[{"name":"Inspect tests","task":"Find gaps","type":"scout","context":"fresh"}]}. Batch independent tasks; avoid overlapping edits. Use "status" to list active workers and unread results; and "result" or "cancel" with a jobId. ' +
 				"Workers share your working directory, run in separate named session forks, and cannot spawn workers.",
 			promptSnippet: "Delegate one-shot tasks to background workers and collect their results.",
 			promptGuidelines: [
@@ -174,6 +130,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 				"Once you hand off a task with `start`, let the subagent do that work rather than doing it yourself. You can continue with other work, but don’t look for work just to fill the time. If there’s nothing else to do, end your turn without claiming the task is complete. When the completion notice arrives, call `result`. Don’t poll `status` or `result`, or use `sleep` to wait.",
 			],
 			parameters: SubagentParams,
+			prepareArguments: prepareSubagentArguments,
 			execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
 				latestCtx = ctx;
 				let input;
@@ -212,7 +169,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 								modelExists: (provider, id) => ctx.modelRegistry.find(provider, id) !== undefined,
 								defaultThinkingFor: (provider, id) => defaultThinkingFor(settings, provider, id),
 							};
-							return successResult(current.start(input, snapshot));
+							return successResult(current.start(input.jobs, snapshot));
 						}
 						case "status":
 							return successResult(await current.status());
@@ -242,10 +199,10 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 				const action = typeof fields.action === "string" ? fields.action : "...";
 				let text = theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", action);
 				if (action === "start") {
-					const name = typeof fields.name === "string" ? fields.name : "...";
-					const type = typeof fields.type === "string" ? fields.type : "?";
-					const context = typeof fields.context === "string" ? fields.context : "?";
-					text += theme.fg("muted", ` ${type}/${context} `) + theme.fg("dim", name);
+					if (Array.isArray(fields.jobs)) {
+						const count = fields.jobs.length;
+						text += theme.fg("muted", ` · ${count} ${count === 1 ? "job" : "jobs"}`);
+					}
 				} else if (action === "result" || action === "cancel") {
 					text += theme.fg("muted", ` ${typeof fields.jobId === "string" ? fields.jobId : ""}`);
 				}
@@ -286,6 +243,10 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 						return new Text(theme.fg("error", `${String(parsed.code)}: ${String(parsed.message ?? "")}`), 0, 0);
 					}
 					if (result.isError) return new Text(theme.fg("error", text), 0, 0);
+					if (Array.isArray(parsed.jobs)) {
+						const count = parsed.jobs.length;
+						return new Text(theme.fg("success", `✓ ${count} ${count === 1 ? "job" : "jobs"} accepted`), 0, 0);
+					}
 					if (typeof parsed.jobId === "string" && typeof parsed.state === "string") {
 						return new Text(
 							theme.fg("success", "✓ ") +

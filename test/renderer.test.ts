@@ -48,12 +48,12 @@ async function renderers() {
 test("subagent call expansion shows the original name and the whole multiline task", async () => {
 	const { call } = await renderers();
 	const name = `long-name-${"x".repeat(150)}-end`;
-	const args = { action: "start", type: "edit", context: "fresh", name, task: "First step\n\n  Indented step\nFinal step" };
-	assert.equal(call(args, false), `subagent start edit/fresh ${name}`);
-	assert.equal(call(args, true), [
-		"subagent", "  action: start", "  type: edit", "  context: fresh", `  name: ${name}`,
-		"  task: First step", "", "      Indented step", "    Final step",
-	].join("\n"));
+	const job = { type: "edit", context: "fresh", name, task: "First step\n\n  Indented step\nFinal step" };
+	const args = { action: "start", jobs: [job, job] };
+	assert.equal(call(args, false), "subagent start · 2 jobs");
+	const expanded = call(args, true);
+	assert.ok(expanded.includes(name));
+	assert.ok(expanded.includes(JSON.stringify(job.task)));
 });
 
 test("subagent result expansion shows full start, cancel, and status payloads", async () => {
@@ -65,10 +65,11 @@ test("subagent result expansion shows full start, cancel, and status payloads", 
 		active: [{ ...start, activity: { phase: "tool", tool: "read", elapsedSeconds: 9 } }],
 		unread: [{ jobId: "older", name: "finished worker", outcome: "completed" }],
 	};
-	assert.equal(result(JSON.stringify(start), false), "✓ worker (job) running");
+	const batch = { jobs: [start, { ...start, jobId: "other" }] };
+	assert.equal(result(JSON.stringify(batch), false), "✓ 2 jobs accepted");
 	assert.equal(result(JSON.stringify(cancel), false), "✓ worker (job) cancelling");
 	assert.equal(result(JSON.stringify(status), false), "workers 1/5 active, 1 unread");
-	for (const payload of [start, cancel, status]) {
+	for (const payload of [batch, cancel, status]) {
 		assert.deepEqual(JSON.parse(result(JSON.stringify(payload), true)), payload);
 	}
 });

@@ -11,6 +11,8 @@ export interface LoggedRequest {
 	model: string;
 	tools: string[];
 	grepDescription?: string;
+	subagentParameters?: AnyMessage;
+	toolResults: string[];
 	reasoningEffort: string | undefined;
 	text: string;
 }
@@ -170,20 +172,19 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 	const calls = subagentCalls(segment);
 	const start = calls.find((c) => c.action === "start");
 	const startResult = start?.result;
-	const jobId: string | undefined = typeof startResult?.jobId === "string" ? startResult.jobId : undefined;
+	const firstJob = startResult?.jobs?.[0];
+	const jobId: string | undefined = typeof firstJob?.jobId === "string" ? firstJob.jobId : undefined;
 
 	// A notice from a previous turn is in the conversation as user text.
 	const noticeSeen = segment.map(contentText).join("\n").includes("Background subagent");
 
 	if (!start) {
-		return toolReply("subagent", {
-			action: "start",
-			name: `Fixture ${type}`,
-			task,
-			type,
-			context,
-			...(scopes && JSON.parse(scopes)),
-		});
+		const job = { name: `Fixture ${type}`, task, type, context, ...(scopes && JSON.parse(scopes)) };
+		const jobs = then === "batch"
+			? [{ ...job, name: "Batch first", task: "echo-tools batch-first-task" }, { ...job, name: "Batch second", task: "echo-tools batch-second-task" }]
+			: then === "nullscope" ? [job, { ...job, name: "Null scope", readScope: null }]
+			: then === "badbatch" ? [job, null] : [job];
+		return toolReply("subagent", { action: "start", jobs });
 	}
 	if (!jobId) {
 		return textReply(`PRIMARY_START_FAILED:${JSON.stringify(startResult ?? null)}`);
@@ -210,10 +211,7 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 		if (starts < 6) {
 			return toolReply("subagent", {
 				action: "start",
-				name: `Fixture ${type} ${starts + 1}`,
-				task,
-				type,
-				context,
+				jobs: [{ name: `Fixture ${type} ${starts + 1}`, task, type, context }],
 			});
 		}
 		return textReply(`PRIMARY_CAPACITY:${JSON.stringify(last.result ?? null)}`);
@@ -280,6 +278,8 @@ export async function startFixtureProvider(): Promise<FixtureProvider> {
 			model: String(body.model ?? ""),
 			tools,
 			grepDescription: (body.tools ?? []).find((t: AnyMessage) => t?.function?.name === "grep")?.function?.description,
+			subagentParameters: (body.tools ?? []).find((t: AnyMessage) => t?.function?.name === "subagent")?.function?.parameters,
+			toolResults: toolResultTexts(messages),
 			reasoningEffort: typeof body.reasoning_effort === "string" ? body.reasoning_effort : undefined,
 			text,
 		});

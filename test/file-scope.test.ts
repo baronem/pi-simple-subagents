@@ -5,25 +5,46 @@ import { join } from "node:path";
 import test from "node:test";
 import { compileFilePolicy, ScopeDenied, workerPrompt } from "../src/file-scope.ts";
 import { parseToolInput } from "../src/validate.ts";
+import { prepareSubagentArguments, type SubagentArgs } from "../src/tool-schema.ts";
+import { ToolError } from "../src/types.ts";
 
-const start = { action: "start", type: "edit", name: "scope", task: "task", context: "fresh" };
+const start = { type: "edit", name: "scope", task: "task", context: "fresh" } as const;
+const batch = (job: unknown) => ({ action: "start", jobs: [job] });
+const parseJob = (job: NonNullable<SubagentArgs["jobs"]>[number]) =>
+	parseToolInput(prepareSubagentArguments(batch(job)));
 
-test("scopes use strict per-action validation and independent defaults", () => {
-	for (const bad of [null, [], "**", {}, { allowlist: [], denylist: ["foo"] }, { allowlist: ["foo"], unexpected: 1 },
-		{ denylist: [] }, { allowlist: [""] }, { allowlist: [null] }, { allowlist: ["a\0b"] },
-		...['[x', 'x]', '{x,y', '@(a|b', 'foo)', '[z-a]'].map((pattern) => ({ allowlist: [pattern] }))]) {
-		assert.throws(() => parseToolInput({ ...start, readScope: bad }), { code: "invalid_input", message: /readScope/ });
+test("scope shapes are checked before coercion", () => {
+	for (const field of ["readScope", "writeScope"]) {
+		for (const bad of [null, [], "**", {}, { allowlist: ["foo"], denylist: ["foo"] },
+			{ allowlist: ["foo"], unexpected: 1 }, { denylist: [] }, { allowlist: [""] },
+			{ allowlist: "foo" }, { allowlist: [42] }, { allowlist: [null] }]) {
+			assert.throws(() => prepareSubagentArguments(batch({ ...start, [field]: bad })), (error: unknown) =>
+				error instanceof Error && !(error instanceof ToolError) && error.message.includes(field));
+		}
 	}
-	assert.throws(() => parseToolInput({ action: "status", readScope: {} }), /not allowed/);
-	assert.throws(() => parseToolInput({ ...start, type: "full", readScope: {} }), /can’t enforce file scopes/);
-	for (const type of ["scout", "research"]) {
-		assert.throws(() => parseToolInput({ ...start, type, writeScope: {} }), /writeScope/);
-		assert.deepEqual(parseToolInput({ ...start, type, writeScope: { allowlist: ["nonexistent"] } }), { ...start, type });
+	assert.throws(() => prepareSubagentArguments({ action: "status", readScope: {} }), /Invalid subagent arguments/);
+});
+
+test("scope semantics validate globs and preset support and normalize independent defaults", () => {
+	for (const pattern of ["a\0b", "[x", "x]", "{x,y", "@(a|b", "foo)", "[z-a]"]) {
+		assert.throws(() => parseJob({ ...start, readScope: { allowlist: [pattern] } }),
+			{ code: "invalid_input", message: /jobs\[0\].*readScope/ });
+	}
+	for (const field of ["readScope", "writeScope"]) {
+		assert.throws(() => parseJob({ ...start, type: "full", [field]: { allowlist: ["foo"] } }),
+			{ code: "invalid_input", message: /can’t enforce file scopes/ });
+	}
+	for (const type of ["scout", "research"] as const) {
+		assert.throws(() => parseJob({ ...start, type, writeScope: { allowlist: ["[x"] } }), /writeScope/);
+		assert.deepEqual(parseJob({ ...start, type, writeScope: { allowlist: ["nonexistent"] } }), batch({ ...start, type }));
 	}
 	const rule = { denylist: [" no match "] };
-	const parsed = parseToolInput({ ...start, writeScope: rule });
-	assert.deepEqual(parsed, { ...start, filePolicy: { writeScope: rule } });
-	assert.ok(parsed.action === "start" && Object.isFrozen(parsed.filePolicy));
+	const parsed = parseJob({ ...start, writeScope: rule });
+	assert.deepEqual(parsed, batch({ ...start, filePolicy: { writeScope: rule } }));
+	assert.ok(parsed.action === "start");
+	const policy = parsed.jobs[0]?.filePolicy;
+	assert.ok(policy?.writeScope && "denylist" in policy.writeScope);
+	assert.ok(Object.isFrozen(policy) && Object.isFrozen(policy.writeScope) && Object.isFrozen(policy.writeScope.denylist));
 });
 
 test("worker prompt shows only effective rules", () => {
