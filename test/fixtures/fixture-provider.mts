@@ -169,6 +169,7 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 	const task = /task=(.+)/.exec(initialText)?.[1]?.split(/\s+then=/)[0] ?? "echo-tools";
 	const then = /then=(\w+)/.exec(initialText)?.[1] ?? "";
 	const scopes = /scopes=(\S+)/.exec(initialText)?.[1];
+	const access = scopes ? JSON.parse(scopes) : type === "full" || then === "capacity" ? "inherit" : type === "research" ? { enable: ["lookups"] } : { read: ["**"], ...(type === "edit" ? { write: ["**"] } : {}) };
 	const calls = subagentCalls(segment);
 	const start = calls.find((c) => c.action === "start");
 	const startResult = start?.result;
@@ -176,13 +177,13 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 	const jobId: string | undefined = typeof firstJob?.jobId === "string" ? firstJob.jobId : undefined;
 
 	// A notice from a previous turn is in the conversation as user text.
-	const noticeSeen = segment.map(contentText).join("\n").includes("Background subagent");
+	const noticeSeen = segment.map(contentText).join("\n").includes("Subagent “");
 
 	if (!start) {
-		const job = { name: `Fixture ${type}`, task, type, context, ...(scopes && JSON.parse(scopes)) };
+		const job = { name: `Fixture ${type}`, task, model: "quick", context, access };
 		const jobs = then === "batch"
-			? [{ ...job, name: "Batch first", task: "echo-tools batch-first-task" }, { ...job, name: "Batch second", task: "echo-tools batch-second-task" }]
-			: then === "nullscope" ? [job, { ...job, name: "Null scope", readScope: null }]
+			? [{ ...job, name: "Batch first", task: "echo-tools batch-first-task" }, { ...job, name: "Batch second", ...(type === "research" ? { access: { read: ["**"] } } : {}), task: "echo-tools batch-second-task" }]
+			: then === "nullscope" ? [job, { ...job, name: "Null scope", access: null }]
 			: then === "badbatch" ? [job, null] : [job];
 		return toolReply("subagent", { action: "start", jobs });
 	}
@@ -199,10 +200,10 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 	if (then === "cancel" && !calls.some((c) => c.action === "cancel") && last.action === "start") {
 		return toolReply("subagent", { action: "cancel", jobId });
 	}
-	if (then === "bash" && last.action === "start" && bashCalls === 0) {
-		return toolReply("bash", { command: "sleep 3" });
+	if ((then === "bash" || then === "escape") && last.action === "start" && bashCalls === 0) {
+		return toolReply("bash", { command: then === "escape" ? "sleep 20" : "sleep 3" });
 	}
-	if (then === "bash" && bashCalls > 0 && !noticeSeen) {
+	if ((then === "bash" || then === "escape") && bashCalls > 0 && !noticeSeen) {
 		// End this run; the queued followUp notice starts the next one.
 		return textReply("PRIMARY_WAITING");
 	}
@@ -211,7 +212,7 @@ function primaryReply(body: AnyMessage, messages: AnyMessage[], tools: string[],
 		if (starts < 6) {
 			return toolReply("subagent", {
 				action: "start",
-				jobs: [{ name: `Fixture ${type} ${starts + 1}`, task, type, context }],
+				jobs: [{ name: `Fixture ${type} ${starts + 1}`, task, model: "quick", access, context }],
 			});
 		}
 		return textReply(`PRIMARY_CAPACITY:${JSON.stringify(last.result ?? null)}`);
@@ -288,8 +289,11 @@ export async function startFixtureProvider(): Promise<FixtureProvider> {
 		// Hold turn two of the disposable crash fixture. The first turn only
 		// read a text file, so there is no command process to orphan on exit.
 		if (isWorker && text.includes("crash-after-read") && messages.some((m) => m.role === "tool")) return;
-		const decision = isWorker
-			? workerReply(body, messages, tools, text)
+		const lastUserText = contentText(messages.filter((message) => message.role === "user").at(-1) ?? {});
+		const probe = /^catalog-probe (\w+)/.exec(lastUserText)?.[1];
+		const system = messages.filter((message) => message.role === "system").map(contentText).join("\n");
+		const decision = probe ? textReply(`CATALOG:${probe}:${tools.includes("subagent")}:${system.includes("freshAlias")}:${system.includes("freshCapability")}:${system.includes("quick: Fixture worker")}`)
+			: isWorker || lastUserText === "codemode-mcp" ? workerReply(body, messages, tools, text)
 			: primaryReply(body, messages, tools, text);
 		const id = `chatcmpl-fixture-${++callCounter}`;
 		const message: AnyMessage = decision.tool

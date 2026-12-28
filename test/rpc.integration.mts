@@ -19,10 +19,11 @@ import { startFixtureProvider, type FixtureProvider } from "./fixtures/fixture-p
 import { createWorkerFork, type ForkDeps } from "../src/forks.ts";
 import { InboxStore } from "../src/inbox.ts";
 import { Supervisor, type SupervisorDeps } from "../src/supervisor.ts";
-import type { FilePolicy } from "../src/types.ts";
-import { resolveWebToolsEntry } from "../src/web-tools.ts";
+import { BASELINE_TOOLS, type Access } from "../src/types.ts";
+import { resolveLoadout, type ToolSource } from "../src/worker-loadout.ts";
+import type { Capability } from "../src/settings.ts";
 import { RpcWorkerAdapter, resolvePiCliPath, type WorkerHandle } from "../src/worker.ts";
-import { isAlive, listDescendants, signalPid, waitForPidsGone } from "../src/process-tree.ts";
+import { isAlive, isRunning, listDescendants, signalPid, waitForPidsGone } from "../src/process-tree.ts";
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -69,13 +70,23 @@ interface Env {
 	cwd: string;
 }
 
-const webToolsDirCandidates = [
-	process.env.PI_WEB_TOOLS_DIR,
-	join(repoRoot, "..", "pi-web-tools"),
-].filter((p): p is string => Boolean(p));
-const webToolsDir = webToolsDirCandidates.find((p) => existsSync(join(p, "package.json")));
-
-async function makeEnv(root: string, name: string, provider: FixtureProvider, withWebPackage: boolean): Promise<Env> {
+const fixturePackage = join(here, "fixtures", "fixture-package");
+const hookPackage = join(here, "fixtures", "hook-package");
+const crashPackage = join(here, "fixtures", "crash-package");
+const absentSource = "git:https://127.0.0.1:1/missing-fixture";
+const lookups: Capability = { description: "Fixture lookups", packages: [fixturePackage], tools: ["fixture_lookup"] };
+const other: Capability = { description: "Other fixture lookup", packages: [fixturePackage], tools: ["fixture_other"] };
+const shared: Capability = { ...lookups, description: "Second capability sharing the lookup entry and tool" };
+const deferred: Capability = { description: "Deferred fixture", packages: [fixturePackage], tools: ["fixture_unselected"] };
+const missingTool: Capability = { description: "Missing fixture", packages: [fixturePackage], tools: ["fixture_missing"] };
+const selected = { provider: "fixture", id: "fixture-model", thinking: "low", description: "Fixture model" } as const;
+const defaultSettings = { models: { quick: { model: "fixture/fixture-model", thinking: "low", description: "Fixture model" } }, capabilities: { lookups, other } };
+const inherited = [
+ ...["read","grep","find","ls","bash"].map((name) => ({name, path: `builtin:${name}`, source: "builtin"})),
+ {name:"codemode",path:"builtin:codemode",source:"builtin"},
+ {name:"mcp__fixture__ping",path:"builtin:mcp",source:"builtin"},
+] satisfies ToolSource[];
+async function makeEnv(root: string, name: string, provider: FixtureProvider, withFixturePackage: boolean): Promise<Env> {
 	const base = join(root, name);
 	const env: Env = {
 		root: base,
@@ -124,7 +135,7 @@ async function makeEnv(root: string, name: string, provider: FixtureProvider, wi
 			defaultModelId: "fixture-model",
 			defaultThinkingLevel: "high",
 			modelThinkingLevels: { "fixture/fixture-alt": "low" },
-			...(withWebPackage && webToolsDir ? { packages: [webToolsDir] } : {}),
+			packages: withFixturePackage ? [{ source: fixturePackage, extensions: ["tools.mjs", "other.mjs"] }, absentSource] : [],
 		}),
 		"utf8",
 	);
@@ -135,16 +146,20 @@ async function makeEnv(root: string, name: string, provider: FixtureProvider, wi
 		}),
 		"utf8",
 	);
+	await writeSubagentSettings(env, defaultSettings);
 	return env;
 }
 
 async function writeSubagentSettings(env: Env, settings: unknown): Promise<void> {
 	const path = join(env.agentDir, "pi-simple-subagents", "settings.json");
-	if (settings === undefined) {
-		await rm(path, { force: true });
-	} else {
-		await writeFile(path, JSON.stringify(settings), "utf8");
-	}
+	await writeFile(path, JSON.stringify(settings ?? defaultSettings), "utf8");
+}
+
+async function setPackages(env: Env, packages: unknown[]): Promise<void> {
+	const path = join(env.agentDir, "settings.json");
+	const settings = await readJson(path);
+	settings.packages = packages;
+	await writeFile(path, JSON.stringify(settings), "utf8");
 }
 
 function inboxPath(env: Env, sessionId: string): string {
@@ -202,8 +217,9 @@ async function directWorker(
 		modelId?: string;
 		thinking?: string;
 		plantToolCall?: boolean;
-		filePolicy?: FilePolicy;
+		access?: Access;
 		workerCli?: string;
+		capabilities?: Capability[];
 	},
 ): Promise<{ handle: WorkerHandle; outcome: any; requestsFrom: number }> {
 	const parent = await makeParentSession(env, options.plantToolCall ?? false);
@@ -216,23 +232,19 @@ async function directWorker(
 		toolCallId: "call-launch-planted",
 		branch: parent.branch,
 	});
-	const webToolsEntry = await resolveWebToolsEntry({
-		cwd: env.cwd,
-		agentDir: env.agentDir,
-		projectTrusted: true,
-	});
+	const access = options.access ?? (options.type === "full" ? "inherit" : { read: ["**"], ...(options.type === "edit" ? { write: ["**"] } : {}) });
+	const capabilities = options.capabilities ?? (access !== "inherit" && access.enable ? access.enable.map((name) => ({ other, deferred, missingTool, lookups, shared })[name as "other" | "deferred" | "missingTool" | "lookups" | "shared"]!) : []);
+	const loadout = await resolveLoadout(access, capabilities, { ...env, projectTrusted: true }, inherited);
 	const adapter = new RpcWorkerAdapter({ cliPath: options.workerCli ?? cliPath, abortTimeoutMs: 150, settleGraceMs: 400, stopTimeoutMs: 800 });
 	const requestsFrom = provider.requests.length;
 	const handle = adapter.launch(
 		{
-			type: options.type,
+			loadout,
 			task: options.task,
-			filePolicy: options.filePolicy,
 			cwd: env.cwd,
 			agentDir: env.agentDir,
 			sessionDir: env.sessionDir,
 			sessionFile: fork.sessionFile,
-			webToolsEntry,
 			projectTrusted: true,
 			thinking: options.thinking ?? "low",
 			provider: options.providerId ?? "fixture",
@@ -343,32 +355,197 @@ async function main(): Promise<void> {
 	const root = await mkdtemp(join(tmpdir(), "pss-rpc-"));
 	const provider = await startFixtureProvider();
 	console.log(`temp root: ${root}`);
-	console.log(`fixture provider: 127.0.0.1:${provider.port}; web-tools: ${webToolsDir ?? "(absent)"}`);
+	console.log(`fixture provider: 127.0.0.1:${provider.port}`);
+	const previousHome = process.env.HOME;
 	try {
 		const env = await makeEnv(root, "main", provider, true);
+		process.env.HOME = env.home;
 
-		// ---- Direct adapter preset checks ----
-		await scenario("scoped startup spike", async () => {
-			const env = await makeEnv(root, "scoped-spike", provider, false);
-			const options = { type: "scout", task: "echo-tools", filePolicy: { readScope: { allowlist: ["fixture.txt"] } } } as const;
-			const good = await directWorker(env, provider, options);
-			check("scoped tool names", JSON.stringify(workerRequestsSince(provider, good.requestsFrom)[0]?.tools.slice().sort()) === JSON.stringify(["find", "grep", "ls", "read"]), JSON.stringify(good.outcome));
+		// ---- Direct adapter checks ----
+		await scenario("verified startup and exact capability loadout", async () => {
+			const options = { type: "scout", task: "echo-tools", access: { enable: ["lookups", "other", "shared"] } } as const;
+			const bin = join(env.root, "offline-bin");
+			await mkdir(bin);
+			const gitAttempts = join(env.root, "worker-git-attempts");
+			const git = (await execFileAsync("which", ["git"])).stdout.trim();
+			await writeFile(join(bin, "git"), `#!${process.execPath}
+const { appendFileSync } = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args.some(arg => arg === 'clone' || arg === 'fetch' || arg === 'ls-remote')) {
+ appendFileSync(${JSON.stringify(gitAttempts)}, args.join(' ') + '\\n');
+ process.exit(1);
+}
+process.exit(spawnSync(${JSON.stringify(git)}, args, { stdio: 'inherit' }).status ?? 1);
+`, { mode: 0o755 });
+			const offlineShim = join(env.root, "offline-worker.mjs");
+			await writeFile(offlineShim, `process.env.PATH = ${JSON.stringify(`${bin}:`)} + process.env.PATH;\nawait import(${JSON.stringify(cliPath)});\n`);
+			const good = await directWorker(env, provider, { ...options, workerCli: offlineShim });
+			check("worker does not install or refresh an absent configured remote package", !existsSync(gitAttempts));
+			const expected = [...BASELINE_TOOLS, "fixture_lookup", "fixture_other"].sort().join(",");
+			check("worker request selects only baseline and requested installed tools", workerRequestsSince(provider, good.requestsFrom)[0]?.tools.slice().sort().join(",") === expected, JSON.stringify(good.outcome));
+			const request = await directWorker(env, provider, { ...options, task: 'scope-tools [["fixture_lookup",{}]]' });
+			const registry = JSON.parse(JSON.parse(String(request.outcome.text))[0]);
+			check("explicit registry excludes unselected deferred siblings", registry.join(",") === expected, JSON.stringify(registry));
 			const shim = join(env.root, "broken-guard.mjs");
-			await writeFile(shim, `process.env.PI_SIMPLE_SUBAGENTS_FILE_SCOPE = 'null';\nawait import(${JSON.stringify(cliPath)});\n`);
+			await writeFile(shim, `process.env.PI_SIMPLE_SUBAGENTS_WORKER = 'null';\nawait import(${JSON.stringify(cliPath)});\n`);
 			const bad = await directWorker(env, provider, { ...options, workerCli: shim });
-			check("invalid guard prevents dispatch", bad.outcome.kind === "failed" && !bad.outcome.startupFailure && /scope guard|worker-file-guard/i.test(bad.outcome.message) && workerRequestsSince(provider, bad.requestsFrom).length === 0, JSON.stringify(bad.outcome));
-			// A live worker with stock tools of the same names still cannot receive a scoped task.
-			await writeFile(shim, `
-const index = process.argv.findIndex(arg => arg.endsWith('/worker-file-guard.ts'));
-process.argv.splice(index - 1, 2);
-process.argv.splice(process.argv.indexOf('--no-builtin-tools'), 1, '--tools', 'read,grep,find,ls');
-await import(${JSON.stringify(cliPath)});
-`);
-			const stock = await directWorker(env, provider, { ...options, workerCli: shim });
-			check("live worker with stock tools cannot receive scoped task without readiness",
-				stock.outcome.kind === "failed" && /did not confirm activation/.test(stock.outcome.message) &&
-				workerRequestsSince(provider, stock.requestsFrom).length === 0, JSON.stringify(stock.outcome));
+			check("invalid readiness prevents dispatch", bad.outcome.kind === "failed" && workerRequestsSince(provider, bad.requestsFrom).length === 0, JSON.stringify(bad.outcome));
+			await writeFile(shim, `process.argv[process.argv.indexOf('--thinking') + 1] = 'medium';\nawait import(${JSON.stringify(cliPath)});\n`);
+			const mismatch = await directWorker(env, provider, { ...options, workerCli: shim });
+			check("thinking mismatch prevents dispatch", mismatch.outcome.kind === "failed" && /Pi selected.*medium/.test(mismatch.outcome.message) && workerRequestsSince(provider, mismatch.requestsFrom).length === 0, JSON.stringify(mismatch.outcome));
 		});
+		await scenario("worker model selection is enforced against the registry and before requests", async () => {
+			const unknownFrom = provider.requests.length;
+			const unknown = await directWorker(env, provider, {
+				type: "scout",
+				task: "echo-tools",
+				modelId: "fixture-unknown",
+				thinking: "low",
+			});
+			check("known provider with unknown model ID fails before dispatch",
+				unknown.outcome.kind === "failed" && /fixture-unknown/.test(unknown.outcome.message) && workerRequestsSince(provider, unknownFrom).length === 0,
+				JSON.stringify(unknown.outcome));
+
+			const hookEnv = await makeEnv(root, "model-hooks", provider, false);
+			await setPackages(hookEnv, [{ source: hookPackage, extensions: ["index.mjs"] }]);
+			const hookCapability = { description: "Model hook fixture", packages: [hookPackage], tools: ["hook_marker"] };
+
+			const modelFrom = provider.requests.length;
+			const modelChanged = await directWorker(hookEnv, provider, {
+				type: "scout",
+				access: { enable: ["hook"] },
+				capabilities: [hookCapability],
+				task: "echo-tools force-model",
+			});
+			check("before_agent_start model change fails before a provider request",
+				modelChanged.outcome.kind === "failed" && /selected model/i.test(modelChanged.outcome.message) && modelChanged.outcome.message.includes("fixture-alt") && workerRequestsSince(provider, modelFrom).length === 0,
+				JSON.stringify(modelChanged.outcome));
+
+			const thinkingFrom = provider.requests.length;
+			const thinkingChanged = await directWorker(hookEnv, provider, {
+				type: "scout",
+				access: { enable: ["hook"] },
+				capabilities: [hookCapability],
+				task: "echo-tools force-thinking",
+			});
+			check("before_agent_start thinking change fails before a provider request",
+				thinkingChanged.outcome.kind === "failed" && /thinking level/i.test(thinkingChanged.outcome.message) && /high/.test(thinkingChanged.outcome.message) && workerRequestsSince(provider, thinkingFrom).length === 0,
+				JSON.stringify(thinkingChanged.outcome));
+
+			const requestFrom = provider.requests.length;
+			const requestChanged = await directWorker(hookEnv, provider, {
+				type: "scout",
+				access: { enable: ["hook"] },
+				capabilities: [hookCapability],
+				task: "echo-tools force-model-at-request",
+			});
+			check("model change before a provider request fails without sending it",
+				requestChanged.outcome.kind === "failed" && /selected model/i.test(requestChanged.outcome.message) && requestChanged.outcome.message.includes("fixture-alt") && workerRequestsSince(provider, requestFrom).length === 0,
+				JSON.stringify(requestChanged.outcome));
+		});
+
+		await scenario("worker startup failure reaps detached extension process before slot release", async () => {
+			const crashEnv = await makeEnv(root, "crash-init", provider, false);
+			await setPackages(crashEnv, [{ source: crashPackage, extensions: ["index.mjs"] }]);
+			const pidFile = join(crashEnv.root, "detached.pid");
+			const previousPidEnv = process.env.PSS_FIXTURE_CRASH_PID_FILE;
+			process.env.PSS_FIXTURE_CRASH_PID_FILE = pidFile;
+			const parent = await makeParentSession(crashEnv);
+			const inbox = new InboxStore(join(crashEnv.agentDir, "crash-inbox.json"));
+			const adapter = new RpcWorkerAdapter({ cliPath, isolateProcess: true });
+			const notices: Parameters<SupervisorDeps["sendNotice"]>[0][] = [];
+			const warnings: string[] = [];
+			const supervisor = new Supervisor({
+				inbox,
+				adapter: { launch: (spec, callbacks) => adapter.launch(spec, callbacks) },
+				createFork: (request) => createWorkerFork(forkDeps, request),
+				catalog: {
+					models: new Map([["quick", selected]]),
+					capabilities: new Map([["crash", { description: "Crash fixture", packages: [crashPackage], tools: ["fixture_never"] }]]),
+					longRunningReminderMinutes: 0,
+				},
+				sendNotice: (notice) => notices.push(notice),
+				onStatusChange: () => undefined,
+				notifyWarning: (warning) => warnings.push(warning),
+				cleanupConfirmTimeoutMs: 5000,
+			});
+			try {
+				const from = provider.requests.length;
+				const started = supervisor.start(
+					[{ name: "Crash startup", model: "quick", access: { enable: ["crash"] }, context: "fresh", task: "echo-tools" }],
+					{
+						cwd: crashEnv.cwd,
+						agentDir: crashEnv.agentDir,
+						sessionDir: crashEnv.sessionDir,
+						parentSessionFile: parent.file,
+						branch: parent.branch,
+						toolCallId: "crash-init",
+						projectTrusted: true,
+						inheritedTools: [],
+					},
+				);
+				const { jobId } = started.jobs[0]!;
+				await waitFor("detached crash fixture pid file", () => existsSync(pidFile), 10000);
+				const detachedPid = Number((await readFile(pidFile, "utf8")).trim());
+				check("crash fixture spawned a detached process", Number.isInteger(detachedPid) && detachedPid > 1, String(detachedPid));
+				let releasedWhileRunning = false;
+				await waitFor("crash startup job slot release", async () => {
+					const status = await supervisor.status();
+					if (status.capacity.occupied !== 0) return false;
+					if (isRunning(detachedPid)) releasedWhileRunning = true;
+					return true;
+				}, 15000);
+				await waitFor("crash startup completion notice", () => notices.length > 0, 5000);
+				const result = await supervisor.result(jobId);
+				check("startup failure is reported", result.outcome === "failed" && /fixture initialization failed|Worker failed to start|Failed to load/i.test(result.message), JSON.stringify(result));
+				check("task was never sent to the provider", provider.requests.slice(from).length === 0, String(provider.requests.slice(from).length));
+				check("detached process is gone before the slot is released", !releasedWhileRunning && !isRunning(detachedPid), JSON.stringify({ releasedWhileRunning, alive: isAlive(detachedPid), warnings }));
+				if (isAlive(detachedPid)) signalPid(detachedPid, "SIGKILL");
+			} finally {
+				await supervisor.shutdown();
+				if (previousPidEnv === undefined) delete process.env.PSS_FIXTURE_CRASH_PID_FILE;
+				else process.env.PSS_FIXTURE_CRASH_PID_FILE = previousPidEnv;
+			}
+		});
+
+		await scenario("selected deferred and late registration", async () => {
+			const explicit = await directWorker(env, provider, { type: "scout", access: { enable: ["deferred", "other"] }, task: "echo-tools" });
+			const tools = workerRequestsSince(provider, explicit.requestsFrom)[0]?.tools;
+			check("selected deferred and resources_discover tools reach the provider", explicit.outcome.kind === "completed" && tools?.slice().sort().join(",") === [...BASELINE_TOOLS, "fixture_other", "fixture_unselected"].sort().join(","), JSON.stringify(explicit.outcome));
+			const missing = await directWorker(env, provider, { type: "scout", access: { enable: ["missingTool"] }, task: "echo-tools" });
+			check("genuinely missing tool fails before dispatch", missing.outcome.kind === "failed" && /fixture_missing/.test(missing.outcome.message) && workerRequestsSince(provider, missing.requestsFrom).length === 0);
+			const activate = join(env.root, "activate-deferred.mjs");
+			await writeFile(activate, `export default function (pi) { pi.on('resources_discover', () => pi.setActiveTools([...pi.getActiveTools(), 'fixture_unselected'])); }\n`);
+			const { client, sessionId } = await launchPrimary(env, { sessionId: "deferred", extraArgs: ["-e", activate, "--tools", "subagent,fixture_unselected"] });
+			try {
+				const from = provider.requests.length;
+				await client.prompt("delegate-primary type=full task=echo-tools");
+				const { record } = await waitForInboxRecord(env, sessionId);
+				check("explicitly active parent deferred tool is inherited", record.outcome === "completed" && workerRequestsSince(provider, from)[0]?.tools.join(",") === "fixture_unselected", JSON.stringify(record));
+			} finally { await client.stop(); }
+		});
+
+		await scenario("runtime registration collision (known Pi API gap)", async () => {
+			const collisionEnv = await makeEnv(root, "collision", provider, false);
+			const packages = ["first", "second"].map((name) => join(collisionEnv.root, name));
+			for (const pkg of packages) {
+				await mkdir(pkg);
+				await writeFile(join(pkg, "package.json"), JSON.stringify({ name: pkg.split("/").at(-1), pi: { extensions: ["./index.mjs"] } }));
+				await writeFile(join(pkg, "index.mjs"), `export default pi => pi.on('session_start', () => pi.registerTool({name:'fixture_collision',label:'Collision',description:'collision',parameters:{type:'object',properties:{}},execute:async()=>({content:[]})}));\n`);
+			}
+			await writeFile(join(collisionEnv.agentDir, "settings.json"), JSON.stringify({ packages }));
+			const result = await directWorker(collisionEnv, provider, { type: "scout", access: { enable: ["collision"] }, task: "echo-tools",
+				capabilities: [{ description: "Collision", packages, tools: ["fixture_collision"] }] });
+			if (result.outcome.kind === "failed" && /conflict/i.test(result.outcome.message) && workerRequestsSince(provider, result.requestsFrom).length === 0) {
+				check("runtime collision fails before dispatch", true);
+			} else {
+				assert.equal(result.outcome.kind, "completed", JSON.stringify(result.outcome));
+				assert.ok(workerRequestsSince(provider, result.requestsFrom)[0]?.tools.includes("fixture_collision"));
+				console.log("TODO - reject duplicate runtime registrations; Pi exposes only the winning registration");
+			}
+		});
+
 		await scenario("scoped filesystem tools", async () => {
 			const env = await makeEnv(root, "scoped-files", provider, true);
 			const actualRg = (await execFileAsync("which", ["rg"])).stdout.trim();
@@ -387,7 +564,7 @@ process.exit(run.status ?? 2);
 			await writeFile(join(env.cwd, "file’s.txt"), "fallback secret");
 			const script = (calls: unknown[]) => "scope-tools " + JSON.stringify(calls);
 			const scout = await directWorker(env, provider, {
-				type: "scout", filePolicy: { readScope: { allowlist: ["fixture.txt", "public*.txt", "alias.txt", "file's.txt"] } },
+				type: "scout", access: { read: ["fixture.txt", "public*.txt", "alias.txt", "file's.txt"] },
 				task: script([
 					["read", { path: "@fixture.txt" }], ["read", { path: "alias.txt" }],
 					["find", { pattern: "secret.txt" }], ["ls", {}],
@@ -399,16 +576,16 @@ process.exit(run.status ?? 2);
 			});
 			assert.equal(scout.outcome.kind, "completed", JSON.stringify(scout.outcome));
 			const results: string[] = JSON.parse(scout.outcome.text);
-			check("allowed streaming read and blocked symlink read", results[0]?.includes("alpha fixture") && /Cannot read.*alias.txt.*allowlist/.test(results[1] ?? ""));
+			check("allowed streaming read and blocked symlink read", results[0]?.includes("alpha fixture") && /Cannot read.*alias.txt.*file grants/.test(results[1] ?? ""));
 			check("find and ls expose excluded names", results[2]?.includes("secret.txt") && results[3]?.includes("secret.txt"));
 			check("grep keeps context and limit", /:2: needle approved/.test(results[4] ?? "") && /-1- before/.test(results[4] ?? "") && /-3- after/.test(results[4] ?? "") && results[4]?.includes("1 matches limit reached"), JSON.stringify(results));
 			check("excluded direct search and empty eligible directory give ordinary no matches", results[5] === "No matches found" && results[6] === "No matches found");
-			check("read checks Pi’s alternate filename before opening content", /Cannot read.*allowlist/.test(results[7] ?? "") && !results[7]?.includes("fallback secret"), results[7]);
+			check("read checks Pi’s alternate filename before opening content", /Cannot read.*file grants/.test(results[7] ?? "") && !results[7]?.includes("fallback secret"), results[7]);
 			const searches = (await readFile(argvLog, "utf8")).trim().split("\n").map((row) => JSON.parse(row) as string[]).filter((args) => args.includes("--json"));
 			check("actual rg searches approved files only and never runs for empty operands", searches.length === 1 &&
 				JSON.stringify(searches[0]!.slice(searches[0]!.indexOf("--") + 2).sort()) === JSON.stringify(["./fixture.txt", "./public\nline.txt"].sort()), JSON.stringify(searches));
 			const declarations = workerRequestsSince(provider, scout.requestsFrom)[0];
-			check("scoped prompt and grep declaration reach worker", declarations?.text.includes(`File scope for this job\nRead allowlist: ["fixture.txt","public*.txt","alias.txt","file's.txt"]\nRelative patterns are based on your working directory.\n\nDelegated task:\n`) &&
+			check("scoped prompt and grep declaration reach worker", declarations?.text.includes(`Read rules: ["fixture.txt","public*.txt","alias.txt","file's.txt"]\nWrite rules: none`) &&
 				declarations.grepDescription?.endsWith("This tool searches only files permitted by your read scope. Excluded files won’t appear in the results."));
 			const mixed = join(env.cwd, "mixed");
 			await mkdir(mixed);
@@ -421,7 +598,7 @@ process.exit(run.status ?? 2);
 				["grep", { path: "mixed/binary.txt", pattern: "binary-only" }],
 			]);
 			const scopedBinary = await directWorker(env, provider, {
-				type: "scout", task: grepTask, filePolicy: { readScope: { denylist: ["mixed/excluded.txt"] } },
+				type: "scout", task: grepTask, access: { read: ["**", "!mixed/excluded.txt"] },
 			});
 			assert.equal(scopedBinary.outcome.kind, "completed", JSON.stringify(scopedBinary.outcome));
 			const mixedSearches = (await readFile(argvLog, "utf8")).trim().split("\n").map((row) => JSON.parse(row) as string[])
@@ -429,7 +606,7 @@ process.exit(run.status ?? 2);
 			check("mixed directory rg operands exclude blocked files before content search", mixedSearches.length === 3 &&
 				mixedSearches.every((args, i) => JSON.stringify(args.slice(args.indexOf("--") + 2).sort()) ===
 					JSON.stringify(i === 2 ? [join(mixed, "binary.txt")] : ["./binary.txt", "./text.txt"])), JSON.stringify(mixedSearches));
-			const stockBinary = await directWorker(env, provider, { type: "scout", task: grepTask });
+			const stockBinary = await directWorker(env, provider, { type: "scout", access: "inherit", task: grepTask });
 			assert.equal(stockBinary.outcome.kind, "completed", JSON.stringify(stockBinary.outcome));
 			const scopedResults: string[] = JSON.parse(scopedBinary.outcome.text);
 			const stockResults: string[] = JSON.parse(stockBinary.outcome.text);
@@ -442,62 +619,25 @@ process.exit(run.status ?? 2);
 			await writeFile(join(env.cwd, "allowed.png"), png);
 			await writeFile(join(env.cwd, "denied.png"), png);
 			const images = await directWorker(env, provider, {
-				type: "scout", filePolicy: { readScope: { allowlist: ["allowed.png"] } },
+				type: "scout", access: { read: ["allowed.png"] },
 				task: script([["read", { path: "allowed.png" }], ["read", { path: "denied.png" }]]),
 			});
 			const imageResults = workerRequestsSince(provider, images.requestsFrom).at(-1)?.text;
 			check("scoped read retains Pi image handling and denies excluded images", imageResults?.includes("Read image file [image/png]") && /Cannot read.*denied.png/.test(imageResults), JSON.stringify(images.outcome));
-			if (webToolsDir) {
-				const research = await directWorker(env, provider, { type: "research", task: "echo-tools", filePolicy: { readScope: { denylist: ["secret.txt"] } } });
-				check("scoped research retains only its preset tools including web", workerRequestsSince(provider, research.requestsFrom)[0]?.tools.slice().sort().join(",") === "find,grep,ls,read,webfetch,websearch", JSON.stringify(research.outcome));
-			}
-			for (const readDenied of [false, true]) {
-				const edit = await directWorker(env, provider, {
-					type: "edit", filePolicy: readDenied ? { readScope: { denylist: ["fixture.txt"] } } : { writeScope: { allowlist: ["new/**/*.txt"] } },
-					task: script([
-						["edit", { path: "fixture.txt", edits: [{ oldText: "alpha", newText: "beta" }] }],
-						...(readDenied ? [] : [
-							["write", { path: "denied/nested/file.txt", content: "blocked" }],
-							["write", { path: "new/nested/file.txt", content: "allowed" }],
-						]),
-					]),
-				});
-				check(`edit blocked by ${readDenied ? "read" : "write"} permission before mutation`, edit.outcome.text?.includes(readDenied ? "read denylist" : "write allowlist") &&
-					(await readFile(join(env.cwd, "fixture.txt"), "utf8")) === "alpha fixture\n", JSON.stringify(edit.outcome));
-				if (!readDenied) {
-					check("denied write does not mkdir", edit.outcome.text?.includes("Cannot write") && !existsSync(join(env.cwd, "denied")));
-					check("allowed new file and nested directories", await readFile(join(env.cwd, "new/nested/file.txt"), "utf8") === "allowed");
-					check("write-only policy keeps ordinary grep", !workerRequestsSince(provider, edit.requestsFrom)[0]?.grepDescription?.includes("permitted by your read scope"));
-				}
-			}
-		});
-
-		await scenario("primary scope transport, no-op write scope, and full refusal", async () => {
-			for (const [type, scopes, expected] of [
-				["scout", { readScope: { allowlist: "fixture.txt" } }, "structural"],
-				["scout", { readScope: { allowlist: ["fixture.txt"], denylist: ["file"] } }, "structural"],
-				["full", { readScope: { allowlist: ["fixture.txt"] } }, "can’t enforce file scopes"],
-				["scout", { writeScope: { denylist: ["**"] } }, ""],
-			] as const) {
-				const env = await makeEnv(root, `transport-${type}-${JSON.stringify(scopes).length}`, provider, false);
-				const from = provider.requests.length;
-				const { client, sessionId } = await launchPrimary(env);
-				try {
-					await client.prompt(`delegate-primary type=${type} scopes=${JSON.stringify(scopes)} task=echo-tools`);
-					if (expected) {
-						await waitFor("scope rejection in provider tool result", () => provider.requests.slice(from).some((r) =>
-							r.tools.includes("subagent") && r.toolResults.some((text) => expected === "structural"
-								? /^Invalid subagent arguments at \/jobs\/0\/readScope\b/.test(text)
-								: text.startsWith('{"code":"invalid_input",') && text.includes(expected))), 6000);
-						check("scope rejection creates no worker or fork", workerRequestsSince(provider, from).length === 0 && (await readdir(env.sessionDir)).length === 1);
-					} else {
-						const { record } = await waitForInboxRecord(env, sessionId);
-						check("ignored write scope uses unscoped prompt", record.outcome === "completed" &&
-							workerRequestsSince(provider, from)[0]?.text.includes("Delegated task:\necho-tools") &&
-							!workerRequestsSince(provider, from)[0]?.text.includes("File scope for this job"));
-					}
-				} finally { await client.stop(); }
-			}
+			const edit = await directWorker(env, provider, {
+				type: "edit", access: { write: ["fixture.txt", "new/**"] },
+				task: script([
+					["edit", { path: "fixture.txt", edits: [{ oldText: "alpha", newText: "beta" }] }],
+					["read", { path: "fixture.txt" }],
+					["grep", { pattern: "beta" }],
+					["write", { path: "denied/nested/file.txt", content: "blocked" }],
+					["write", { path: "new/nested/file.txt", content: "allowed" }],
+				]),
+			});
+			check("write-only edit works while reads and grep are denied", (await readFile(join(env.cwd, "fixture.txt"), "utf8")) === "beta fixture\n" &&
+				edit.outcome.text?.includes("Cannot read") && edit.outcome.text?.includes("No matches found"), JSON.stringify(edit.outcome));
+			check("denied write does not mkdir", !existsSync(join(env.cwd, "denied")));
+			check("allowed nested file written", await readFile(join(env.cwd, "new/nested/file.txt"), "utf8") === "allowed");
 		});
 
 		await scenario("guard load failure produces a readable failed outcome without dispatch", async () => {
@@ -511,7 +651,7 @@ process.exit(run.status ?? 2);
 			const { client, sessionId } = await launchPrimary(env, { extension: join(copy, "index.ts") });
 			const from = provider.requests.length;
 			try {
-				await client.prompt('delegate-primary type=scout scopes={"readScope":{"allowlist":["fixture.txt"]}} task=echo-tools');
+				await client.prompt('delegate-primary type=scout scopes={"read":["fixture.txt"]} task=echo-tools');
 				const { record } = await waitForInboxRecord(env, sessionId);
 				check("missing guard fails closed in inbox", record.outcome === "failed" && /worker-file-guard|scope guard/.test(record.message) && workerRequestsSince(provider, from).length === 0, record.message);
 			} finally { await client.stop(); }
@@ -522,7 +662,7 @@ process.exit(run.status ?? 2);
 			const { outcome } = await directWorker(env, provider, { type: "scout", task: "echo-tools" });
 			check("scout completes", outcome.kind === "completed", JSON.stringify(outcome));
 			const tools = String(outcome.text ?? "").match(/TOOLS=([^\s]+)/)?.[1]?.split(",").sort() ?? [];
-			check("scout tools exactly", JSON.stringify(tools) === JSON.stringify(["find", "grep", "ls", "read"]), tools.join(","));
+			check("scout tools exactly", JSON.stringify(tools) === JSON.stringify([...BASELINE_TOOLS].sort()), tools.join(","));
 			const reqs = workerRequestsSince(provider, from);
 			check("scout request has AGENTS.md + skill", reqs.some((r) => r.text.includes("AGENTSMARKER") && r.text.includes("fixture-skill")));
 		});
@@ -535,43 +675,50 @@ process.exit(run.status ?? 2);
 			check("edit wrote shared checkout file", written.includes("fixture wrote this"), written);
 		});
 
-		if (webToolsDir) {
-			await scenario("direct research preset has web tools", async () => {
-				const { outcome } = await directWorker(env, provider, { type: "research", task: "echo-tools" });
-				const tools = String(outcome.text ?? "").match(/TOOLS=([^\s]+)/)?.[1]?.split(",").sort() ?? [];
-				check(
-					"research tools exactly",
-					JSON.stringify(tools) === JSON.stringify(["find", "grep", "ls", "read", "webfetch", "websearch"]),
-					tools.join(","),
-				);
-				const web = await directWorker(env, provider, { type: "research", task: "web-validation" });
-				check("research web tools reach validation", web.outcome.kind === "completed" && String(web.outcome.text).startsWith("WEB:"), JSON.stringify(web.outcome));
-			});
+		await scenario("inherited MCP and codemode", async () => {
+			const mcp = await directWorker(env, provider, { type: "full", task: "call-mcp" });
+			check("inherited direct MCP call works", String(mcp.outcome.text).includes("pong fixture"), JSON.stringify(mcp.outcome));
+			const cm = await directWorker(env, provider, { type: "full", task: "codemode-mcp" });
+			check("inherited codemode MCP call works", String(cm.outcome.text).includes("pong fixture"), JSON.stringify(cm.outcome));
+		});
 
-			await scenario("direct full preset: MCP direct + codemode MCP, ls excluded from codemode", async () => {
-				const { outcome } = await directWorker(env, provider, { type: "full", task: "echo-tools" });
-				const tools = String(outcome.text ?? "").match(/TOOLS=([^\s]+)/)?.[1]?.split(",").sort() ?? [];
-				check(
-					"full tools include codemode+mcp",
-					tools.includes("codemode") && tools.includes("mcp__fixture__ping") && tools.includes("bash"),
-					tools.join(","),
-				);
-				const mcp = await directWorker(env, provider, { type: "full", task: "call-mcp" });
-				check("full direct MCP call works", String(mcp.outcome.text ?? "").includes("pong fixture"), JSON.stringify(mcp.outcome));
-				const cm = await directWorker(env, provider, { type: "full", task: "codemode-mcp" });
-				check("full codemode MCP call works", String(cm.outcome.text ?? "").includes("pong fixture"), JSON.stringify(cm.outcome));
-				const ls = await directWorker(env, provider, { type: "full", task: "codemode-ls" });
-				check(
-					"full codemode cannot call excluded ls",
-					ls.outcome.kind === "completed" && !String(ls.outcome.text).includes("Script completed"),
-					JSON.stringify(ls.outcome),
-				);
-				const scoutCm = await directWorker(env, provider, { type: "scout", task: "codemode-mcp" });
-				check("scout has no codemode/MCP path", !String(scoutCm.outcome.text ?? "").includes("pong fixture"), JSON.stringify(scoutCm.outcome));
+		await scenario("default indirect MCP does not widen inherited access", async () => {
+			const mcpEnv = await makeEnv(root, "indirect-mcp", provider, false);
+			await writeFile(join(mcpEnv.agentDir, "mcp.json"), JSON.stringify({ mcpServers: { fixture: { command: "node", args: [mcpFixturePath] } } }));
+			const { client, sessionId, sessionFile } = await launchPrimary(mcpEnv, { extraArgs: ["--tools", "subagent,codemode"] });
+			try {
+				await client.prompt("codemode-mcp");
+				await waitFor("parent calls indirect MCP through codemode", async () => (await readFile(sessionFile, "utf8").catch(() => "")).includes("CODEMODE_MCP:Script completed"));
+				const from = provider.requests.length;
+				await client.prompt("delegate-primary type=full task=echo-tools");
+				const { record } = await waitForInboxRecord(mcpEnv, sessionId);
+				check("indirect MCP is callable in parent but not inherited", record.outcome === "completed" && workerRequestsSince(provider, from)[0]?.tools.join(",") === "codemode", JSON.stringify(record));
+			} finally { await client.stop(); }
+		});
+
+		await scenario("inherited loadout uses actual active parent tools and their sources", async () => {
+			const optional = join(env.root, "fixture-optional.mjs");
+			await writeFile(optional, `export default function (pi) {
+ if (process.env.PI_SIMPLE_SUBAGENTS_WORKER) throw new Error('optional extension unavailable in workers');
+ const name = 'fixture_optional';
+ pi.registerTool({ name, label:name, description:name, parameters:{type:'object',properties:{}}, execute:async() => ({content:[]}) });
+}\n`);
+			const { client, sessionId } = await launchPrimary(env, {
+				sessionId: "active-tools",
+				extraArgs: ["-e", optional, "--tools", "subagent,read,codemode,mcp__fixture__ping,fixture_lookup,fixture_primary_only,fixture_optional"],
 			});
-		} else {
-			console.log("skip - web-dependent presets (pi-web-tools sibling not found)");
-		}
+			try {
+				const from = provider.requests.length;
+				await client.prompt("delegate-primary type=full task=echo-tools");
+				const { record } = await waitForInboxRecord(env, sessionId);
+				const worker = workerRequestsSince(provider, from).find((request) => request.text.includes("Delegated task:"));
+				check("parent core, bundled and file-backed tools are inherited; inactive and parent-only tools are not",
+					record.outcome === "completed" && worker?.tools.slice().sort().join(",") === "codemode,fixture_lookup,mcp__fixture__ping,read" &&
+					worker.text.includes("Unavailable: fixture_optional, fixture_primary_only") &&
+					workerRequestsSince(provider, from).filter((request) => request.text.includes("Delegated task:")).length === 1,
+					JSON.stringify({ record, tools: worker?.tools }));
+			} finally { await client.stop(); }
+		});
 
 		await scenario("direct inherit strips primary-only tools and launch batch", async () => {
 			const { outcome } = await directWorker(env, provider, {
@@ -581,7 +728,7 @@ process.exit(run.status ?? 2);
 				plantToolCall: true,
 			});
 			const tools = String(outcome.text ?? "").match(/TOOLS=([^\s]+)/)?.[1]?.split(",").sort() ?? [];
-			check("inherit tools are scout only", JSON.stringify(tools) === JSON.stringify(["find", "grep", "ls", "read"]), tools.join(","));
+			check("inherit tools are scout only", JSON.stringify(tools) === JSON.stringify([...BASELINE_TOOLS].sort()), tools.join(","));
 		});
 
 		await scenario("direct slash-like task stays literal", async () => {
@@ -618,7 +765,7 @@ process.exit(run.status ?? 2);
 				const { RpcWorkerAdapter: A } = await import("../src/worker.ts");
 				const h = new A({ cliPath }).launch(
 					{
-						type: "scout",
+						loadout: await resolveLoadout({ read: ["**"] }, [], { ...env, projectTrusted: true }, []),
 						task: "bash-gate",
 						cwd: env.cwd,
 						agentDir: env.agentDir,
@@ -634,7 +781,7 @@ process.exit(run.status ?? 2);
 				return { handle: h };
 			})();
 			void handle.cancel();
-			const outcome = await Promise.race([handle.done, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 30000))]) as any;
+			const outcome = await Promise.race([handle.done, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 30000).unref())]) as any;
 			check("startup cancel resolves cancelled", outcome.kind === "cancelled", JSON.stringify(outcome));
 			if (handle.pid) check("startup-cancel worker pid gone", !isAlive(handle.pid));
 			check("no sleep 45 leftovers", (await findSleep45()).length === 0);
@@ -655,13 +802,12 @@ process.exit(run.status ?? 2);
 				const adapter = new RpcWorkerAdapter({ cliPath, abortTimeoutMs: 150, settleGraceMs: 400, stopTimeoutMs: 800 });
 				return adapter.launch(
 					{
-						type: "full",
+						loadout: await resolveLoadout("inherit", [], { ...env, projectTrusted: true }, inherited),
 						task: "bash-gate",
 						cwd: env.cwd,
 						agentDir: env.agentDir,
 						sessionDir: env.sessionDir,
 						sessionFile: fork.sessionFile,
-						webToolsEntry: await resolveWebToolsEntry({ cwd: env.cwd, agentDir: env.agentDir, projectTrusted: true }),
 						projectTrusted: true,
 						thinking: "low",
 						provider: "fixture",
@@ -711,7 +857,7 @@ process.exit(run.status ?? 2);
 				void cancelPromise.catch(() => undefined);
 				fOutcome = await Promise.race([
 					forced.done,
-					new Promise((_, reject) => setTimeout(() => reject(new Error("forced done timeout")), 20000)),
+					new Promise((_, reject) => setTimeout(() => reject(new Error("forced done timeout")), 20000).unref()),
 				]);
 			} finally {
 				process.env.PATH = savedPath;
@@ -728,7 +874,7 @@ process.exit(run.status ?? 2);
 		});
 
 		// ---- Primary (RPC) scenarios through the real extension ----
-		await scenario("primary delegate scout: notice, inbox, result, fork name, fallback model/thinking", async () => {
+		await scenario("primary delegate scout: notice, inbox, result, fork name, selected model/thinking", async () => {
 			await writeSubagentSettings(env, undefined);
 			const { client, sessionId, sessionFile } = await launchPrimary(env, { sessionId: "p1", thinking: "minimal" });
 			try {
@@ -740,9 +886,9 @@ process.exit(run.status ?? 2);
 					return text.includes("PRIMARY_RESULT:completed");
 				});
 				const sessionText = await readFile(sessionFile, "utf8");
-				check("notice is a custom_message in primary history", sessionText.includes("Background subagent"));
+				check("notice is a custom_message in primary history", sessionText.includes("Subagent “"));
 				check("result text reached primary", sessionText.includes("TOOLS=read,grep,find,ls") || sessionText.includes("TOOLS="));
-				check("fallback uses primary model+thinking", String(record.message).includes("MODEL=fixture-model") && String(record.message).includes("EFFORT=minimal"), String(record.message));
+				check("uses selected model+thinking", String(record.message).includes("MODEL=fixture-model") && String(record.message).includes("EFFORT=low"), String(record.message));
 				const listed = await SessionManager.list(env.cwd, env.sessionDir);
 				const forkInfo = listed.find((s) => s.name === "SUBAGENT: Fixture scout");
 				check("worker fork named and parent-linked", Boolean(forkInfo && forkInfo.parentSessionPath === sessionFile), JSON.stringify(forkInfo ?? null));
@@ -756,8 +902,8 @@ process.exit(run.status ?? 2);
 			const { client, sessionFile } = await launchPrimary(env, { sessionId: "batch" });
 			try {
 				const declarationFrom = provider.requests.length;
-				const scopes = '{"readScope":{"allowlist":["fixture.txt"]},"writeScope":{"denylist":["private.txt"]}}';
-				for (const [then, path] of [["badbatch", "/jobs/1"], ["nullscope", "/jobs/1/readScope"]]) {
+				const scopes = '{"read":["fixture.txt"],"write":["**","!private.txt"]}';
+				for (const [then, path] of [["badbatch", "/jobs/1"], ["nullscope", "/jobs/1/access"]]) {
 					const from = provider.requests.length;
 					await client.prompt(`delegate-primary type=edit scopes=${scopes} then=${then}`);
 					await waitFor("structural batch error in provider tool result", () => provider.requests.slice(from).some((r) =>
@@ -780,19 +926,14 @@ process.exit(run.status ?? 2);
 				assert.deepEqual([jobs.type, jobs.minItems, jobs.maxItems], ["array", 1, 5]);
 				assert.equal(jobs.items.type, "object");
 				assert.equal(jobs.items.additionalProperties, false);
-				assert.deepEqual(jobs.items.required.slice().sort(), ["context", "name", "task", "type"]);
+				assert.deepEqual(jobs.items.required.slice().sort(), ["access", "context", "model", "name", "task"]);
 				const properties = jobs.items.properties;
 				for (const key of ["name", "task"]) {
 					assert.deepEqual([properties[key].type, properties[key].minLength], ["string", 1]);
 				}
-				assert.deepEqual(properties.type.anyOf.map((entry: { const: string }) => entry.const), ["scout", "research", "edit", "full"]);
 				assert.deepEqual(properties.context.anyOf.map((entry: { const: string }) => entry.const), ["fresh", "inherit"]);
-				for (const field of ["readScope", "writeScope"]) {
-					assert.deepEqual(properties[field].anyOf, ["allowlist", "denylist"].map((key) => ({
-						type: "object", additionalProperties: false, required: [key],
-						properties: { [key]: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } } },
-					})));
-				}
+				assert.equal(properties.access.anyOf[0].const, "inherit");
+				assert.equal(properties.access.anyOf[1].minProperties, 1);
 
 				check("provider receives the typed subagent declaration", true);
 
@@ -800,7 +941,7 @@ process.exit(run.status ?? 2);
 				await client.prompt(`delegate-primary type=edit context=inherit marker=common-batch-marker scopes=${scopes} then=batch`);
 				await waitFor("both scoped worker fixtures", () => ["batch-first-task", "batch-second-task"].every((tag) =>
 					workerRequestsSince(provider, from).some((r) => r.text.includes(`Delegated task:\necho-tools ${tag}`) &&
-						r.text.includes('Read allowlist: ["fixture.txt"]\nWrite denylist: ["private.txt"]'))));
+						r.text.includes('Read rules: ["fixture.txt"]\nWrite rules: ["**","!private.txt"]'))));
 				const forks = (await SessionManager.list(env.cwd, env.sessionDir)).filter((s) => s.parentSessionPath === sessionFile);
 				assert.equal(forks.length, 2);
 				assert.equal(new Set(forks.map((s) => s.id)).size, 2);
@@ -819,24 +960,8 @@ process.exit(run.status ?? 2);
 			}
 		});
 
-		await scenario("primary configured model-only uses Pi default thinking for that model", async () => {
-			await writeSubagentSettings(env, { types: { scout: { model: "fixture/fixture-alt" } } });
-			const { client, sessionId } = await launchPrimary(env, { sessionId: "p2", thinking: "minimal" });
-			try {
-				await client.prompt("delegate-primary type=scout context=fresh task=echo-tools");
-				const { record } = await waitForInboxRecord(env, sessionId);
-				check(
-					"model-only alt + per-model default thinking low",
-					String(record.message).includes("MODEL=fixture-alt") && String(record.message).includes("EFFORT=low"),
-					String(record.message),
-				);
-			} finally {
-				await client.stop().catch(() => undefined);
-			}
-		});
-
 		await scenario("primary configured model+thinking reaches the request", async () => {
-			await writeSubagentSettings(env, { types: { scout: { model: "fixture/fixture-alt", thinking: "xhigh" } } });
+			await writeSubagentSettings(env, { ...defaultSettings, models: { quick: { model: "fixture/fixture-alt", thinking: "xhigh", description: "Alternate" } } });
 			const { client, sessionId } = await launchPrimary(env, { sessionId: "p3", thinking: "minimal" });
 			try {
 				await client.prompt("delegate-primary type=scout context=fresh task=echo-tools");
@@ -846,18 +971,6 @@ process.exit(run.status ?? 2);
 					String(record.message).includes("MODEL=fixture-alt") && String(record.message).includes("EFFORT=xhigh"),
 					String(record.message),
 				);
-			} finally {
-				await client.stop().catch(() => undefined);
-			}
-		});
-
-		await scenario("primary thinking-alone config is ignored (primary thinking wins)", async () => {
-			await writeSubagentSettings(env, { types: { scout: { thinking: "minimal" } } });
-			const { client, sessionId } = await launchPrimary(env, { sessionId: "p4", thinking: "high" });
-			try {
-				await client.prompt("delegate-primary type=scout context=fresh task=echo-tools");
-				const { record } = await waitForInboxRecord(env, sessionId);
-				check("thinking alone ignored", String(record.message).includes("EFFORT=high"), String(record.message));
 			} finally {
 				await client.stop().catch(() => undefined);
 			}
@@ -920,8 +1033,9 @@ process.exit(run.status ?? 2);
 				await waitFor("capacity result", async () => (await readFile(sessionFile, "utf8").catch(() => "")).includes("PRIMARY_CAPACITY"));
 				const text = await readFile(sessionFile, "utf8");
 				check("sixth start at_capacity payload", text.includes("at_capacity"), "");
-				// Cleanup: stopping the primary must cancel all five running workers.
-				await client.stop().catch(() => undefined);
+				// RpcClient.stop hard-kills after only one second. Let Pi finish graceful shutdown.
+				const process = (client as unknown as { process: import("node:child_process").ChildProcess }).process;
+				process.kill("SIGTERM");
 				await waitFor("capacity workers cancelled in inbox", async () => {
 					try {
 						const data = await readJson(inboxPath(env, sessionId));
@@ -932,9 +1046,8 @@ process.exit(run.status ?? 2);
 				}, 30000);
 				check("quit/stop cancelled capacity workers and saved records", true);
 				check("capacity workers descendants gone", (await findSleep45()).length === 0, JSON.stringify(await findSleep45()));
-			} catch (error) {
+			} finally {
 				await client.stop().catch(() => undefined);
-				throw error;
 			}
 		});
 
@@ -951,12 +1064,12 @@ process.exit(run.status ?? 2);
 				check("switch saved cancelled record in old inbox", record.outcome === "cancelled" && record.read === false, JSON.stringify(record));
 				const messages = await client.getMessages();
 				const texts = JSON.stringify(messages);
-				check("no notice in destination session", !texts.includes("Background subagent"));
+				check("no notice in destination session", !texts.includes("Subagent “"));
 				check("switch left no sleep 45", (await findSleep45()).length === 0);
 				// Passive reopen: switching back must not replay the notice.
 				await client.switchSession(sessionFile);
 				const reopened = await client.getMessages();
-				check("reopen does not replay notice", !JSON.stringify(reopened).includes("Background subagent"));
+				check("reopen does not replay notice", !JSON.stringify(reopened).includes("Subagent “"));
 				const still = await readJson(inboxPath(env, sessionId));
 				check("reopen leaves message unread", Object.values<any>(still).every((r) => r.read === false), JSON.stringify(still));
 			} finally {
@@ -1015,10 +1128,10 @@ process.exit(run.status ?? 2);
 				const destInbox = await readJson(inboxPath(env, destState.sessionId)).catch(() => ({}));
 				check("no destination inbox record", !Object.hasOwn(destInbox, jobId), JSON.stringify(destInbox));
 				const messages = await client.getMessages();
-				check("no notice in destination", !JSON.stringify(messages).includes("Background subagent"));
+				check("no notice in destination", !JSON.stringify(messages).includes("Subagent “"));
 				await client.switchSession(sessionFile);
 				const reopened = await client.getMessages();
-				check("reopen replays no notice", !JSON.stringify(reopened).includes("Background subagent"));
+				check("reopen replays no notice", !JSON.stringify(reopened).includes("Subagent “"));
 				const still = await readJson(inboxPath(env, sessionId));
 				check("reopened record still unread", still[jobId]?.read === false, JSON.stringify(still[jobId] ?? null));
 			} finally {
@@ -1047,66 +1160,16 @@ process.exit(run.status ?? 2);
 			}
 		});
 
-		await scenario("configured extension-only model falls back to primary model+thinking in worker", async () => {
-			await writeSubagentSettings(env, { types: { scout: { model: "extfixture/ext-model", thinking: "low" } } });
+		await scenario("configured extension-only model fails without fallback", async () => {
+			await writeSubagentSettings(env, { ...defaultSettings, models: { quick: { model: "extfixture/ext-model", thinking: "low", description: "Extension model" } } });
 			const extPath = await writeExtProviderExtension(env, provider);
 			const from = provider.requests.length;
-			const { client, sessionId } = await launchPrimary(env, {
-				sessionId: "p11",
-				thinking: "minimal",
-				extraArgs: ["-e", extPath],
-			});
-			try {
-				await client.prompt('delegate-primary type=scout context=fresh scopes={"readScope":{"allowlist":["fixture.txt"]}} task=echo-tools');
-				const { record } = await waitForInboxRecord(env, sessionId);
-				check(
-					"fallback uses primary model+thinking",
-					record.outcome === "completed" &&
-						String(record.message).includes("MODEL=fixture-model") &&
-						String(record.message).includes("EFFORT=minimal"),
-					JSON.stringify(record),
-				);
-				const workerReqs = workerRequestsSince(provider, from).filter((r) => r.text.includes("Delegated task:"));
-				check("fallback sent exactly one task", workerReqs.length === 1, `${workerReqs.length}`);
-				check("fallback retains scoped prompt and guarded grep", workerReqs[0]?.text.includes('Read allowlist: ["fixture.txt"]') &&
-					workerReqs[0]?.grepDescription?.includes("permitted by your read scope"));
-				check(
-					"fallback worker tools unchanged",
-					workerReqs.length === 1 &&
-						JSON.stringify([...workerReqs[0]!.tools].sort()) === JSON.stringify(["find", "grep", "ls", "read"]),
-					workerReqs[0]?.tools.join(",") ?? "none",
-				);
-			} finally {
-				await client.stop().catch(() => undefined);
-			}
-		});
-
-		await scenario("configured and primary models both unavailable in worker: one failed outcome", async () => {
-			await writeSubagentSettings(env, { types: { scout: { model: "extfixture/ext-model", thinking: "low" } } });
-			const extPath = await writeExtProviderExtension(env, provider);
-			const { client, sessionId } = await launchPrimary(env, {
-				sessionId: "p12",
-				thinking: "minimal",
-				extraArgs: ["-e", extPath],
-			});
-			// Switch after startup: CLI --model resolves extension providers before
-			// registration flush and yields a baseUrl-less model Pi cannot call.
-			await client.setModel("extfixture", "ext-alt");
+			const { client, sessionId } = await launchPrimary(env, { sessionId: "p11", extraArgs: ["-e", extPath] });
 			try {
 				await client.prompt("delegate-primary type=scout context=fresh task=echo-tools");
 				const { record } = await waitForInboxRecord(env, sessionId);
-				const data = await readJson(inboxPath(env, sessionId));
-				check("exactly one terminal record", Object.keys(data).length === 1, JSON.stringify(Object.keys(data)));
-				check(
-					"failed fallback names both models",
-					record.outcome === "failed" &&
-						String(record.message).includes("extfixture/ext-model") &&
-						String(record.message).includes("extfixture/ext-alt"),
-					String(record.message),
-				);
-			} finally {
-				await client.stop().catch(() => undefined);
-			}
+				check("unavailable exact model fails without prompting", record.outcome === "failed" && workerRequestsSince(provider, from).length === 0, JSON.stringify(record));
+			} finally { await client.stop(); }
 		});
 
 		await scenario("model sees coded invalid_input tool error for extra field (status with jobId)", async () => {
@@ -1132,30 +1195,22 @@ process.exit(run.status ?? 2);
 			}
 		});
 
-		await scenario("missing pi-web-tools for research is a failed inbox outcome, no substitute", async () => {
-			const env2 = await makeEnv(root, "noweb", provider, false);
-			await writeSubagentSettings(env2, undefined);
-			const { client, sessionId } = await launchPrimary(env2, { sessionId: "p10", thinking: "low" });
+		await scenario("missing capability package fails only its job", async () => {
+			const env2 = await makeEnv(root, "missing-package", provider, false);
+			const { client, sessionId } = await launchPrimary(env2);
 			try {
-				await client.prompt("delegate-primary type=research context=fresh task=echo-tools");
-				const { record } = await waitForInboxRecord(env2, sessionId);
-				check(
-					"research without web-tools fails in inbox",
-					record.outcome === "failed" && String(record.message).includes("pi-web-tools"),
-					JSON.stringify(record),
-				);
-			} finally {
-				await client.stop().catch(() => undefined);
-			}
+				await client.prompt("delegate-primary type=research task=echo-tools then=batch");
+				await waitFor("two saved results", async () => Object.keys(await readJson(inboxPath(env2, sessionId)).catch(() => ({}))).length === 2);
+				const records = Object.values(await readJson(inboxPath(env2, sessionId))) as Array<{outcome:string;message:string}>;
+				check("missing package fails as a saved startup outcome", records.some((record) => record.outcome === "failed" && record.message.includes("No enabled extension entries")) && records.some((record) => record.outcome === "completed"));
+			} finally { await client.stop(); }
 		});
 
-		// The suite exits explicitly below: this fixture leaves a cleanup
-		// observation pending on purpose, but no worker or tool process alive.
-		await scenario("real RPC worker exits after an intermediate turn", async () => {
-			const crashEnv = await makeEnv(root, "crash", provider, false);
+		for (const kind of ["no children", "detached child", "unobservable"] as const) await scenario(`abrupt worker exit: ${kind}`, async () => {
+			const crashEnv = await makeEnv(root, `crash-${kind.replaceAll(" ", "-")}`, provider, false);
 			const parent = await makeParentSession(crashEnv);
 			const inbox = new InboxStore(join(crashEnv.agentDir, "inbox.json"));
-			const adapter = new RpcWorkerAdapter({ cliPath });
+			const adapter = new RpcWorkerAdapter({ cliPath, isolateProcess: kind !== "unobservable" });
 			let handle: WorkerHandle | undefined;
 			const notices: Parameters<SupervisorDeps["sendNotice"]>[0][] = [];
 			const warnings: string[] = [];
@@ -1163,15 +1218,16 @@ process.exit(run.status ?? 2);
 				inbox,
 				adapter: { launch: (spec, callbacks) => (handle = adapter.launch(spec, callbacks)) },
 				createFork: (request) => createWorkerFork(forkDeps, request),
-				resolveWebToolsEntry: async () => undefined,
+				catalog: { models: new Map([["quick", selected]]), capabilities: new Map(), longRunningReminderMinutes: 0 },
 				sendNotice: (notice) => notices.push(notice),
 				onStatusChange: () => undefined,
 				notifyWarning: (warning) => warnings.push(warning),
 				cleanupConfirmTimeoutMs: 300,
 			});
 			try {
+				const from = provider.requests.length;
 				const started = supervisor.start(
-					[{ name: "Crash fixture", type: "scout", context: "fresh", task: "read-fixture crash-after-read" }],
+					[{ name: "Crash fixture", model: "quick", access: kind === "detached child" ? "inherit" : { read: ["**"] }, context: "fresh", task: kind === "detached child" ? "bash-gate" : "read-fixture crash-after-read" }],
 					{
 						cwd: crashEnv.cwd,
 						agentDir: crashEnv.agentDir,
@@ -1180,15 +1236,22 @@ process.exit(run.status ?? 2);
 						branch: parent.branch,
 						toolCallId: "crash-fixture",
 						projectTrusted: true,
-						primaryModel: { provider: "fixture", id: "fixture-model", thinking: "low" },
-						modelExists: () => true,
-						defaultThinkingFor: () => "low",
+						inheritedTools: kind === "detached child" ? [{ name: "bash", path: "builtin:bash", source: "builtin" }] : [],
 					},
 				);
 				const { jobId } = started.jobs[0]!;
-				await waitFor("second worker turn blocked on fixture provider", () => provider.requests.some(
-					(r) => r.text.includes("crash-after-read") && r.text.includes("alpha fixture"),
-				), 15000);
+				let descendants: number[] = [];
+				if (kind === "detached child") {
+					await waitFor("worker Bash descendant exists", async () => {
+						if (!handle?.pid) return false;
+						descendants = await listDescendants(handle.pid);
+						return descendants.length > 0 && (await findSleep45()).some((pid) => descendants.includes(pid));
+					}, 15000);
+				} else {
+					await waitFor("second worker turn blocked on fixture provider", () => provider.requests.slice(from).some(
+						(r) => r.text.includes("crash-after-read") && r.text.includes("alpha fixture"),
+					), 15000);
+				}
 				const pid = handle?.pid;
 				assert.ok(pid);
 				process.kill(pid, "SIGKILL");
@@ -1197,10 +1260,13 @@ process.exit(run.status ?? 2);
 				check("real crash sends one failed notice", notices.length === 1 && notices[0]?.outcome === "failed");
 				const result = await supervisor.result(jobId);
 				check("real crash result is a failure, not an intermediate answer", result.outcome === "failed" && result.message.includes("SIGKILL"), JSON.stringify(result));
-				await supervisor.shutdown();
-				const status = await supervisor.status();
-				check("real crash cleanup stays unconfirmed and holds its slot", status.capacity.occupied === 1 &&
-					status.active[0]?.activity.phase === "stopping" && warnings.some((w) => w.includes("could not be confirmed stopped")));
+				if (kind === "unobservable") {
+					await waitFor("prompt indeterminate diagnostic", () => warnings.some((w) => w.includes("stopped cleanup observation")), 3000);
+					check("indeterminate cleanup retains slot", (await supervisor.status()).capacity.occupied === 1);
+				} else {
+					await waitFor("confirmed cleanup releases slot", async () => (await supervisor.status()).capacity.occupied === 0, 7000);
+					check(`confirmed crash cleanup releases slot (${kind})`, await waitForPidsGone(descendants, 2000));
+				}
 				assert.deepEqual(await supervisor.result(jobId), result);
 				assert.equal(notices.length, 1);
 			} finally {
@@ -1213,6 +1279,8 @@ process.exit(run.status ?? 2);
 			}
 		});
 	} finally {
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
 		await provider.close().catch(() => undefined);
 		if (process.env.PSS_KEEP) {
 			console.log(`kept temp root: ${root}`);
@@ -1227,8 +1295,4 @@ process.exit(run.status ?? 2);
 main().catch((error) => {
 	console.error(error);
 	process.exitCode = 1;
-}).finally(() => {
-	// The esbuild service or the intentionally unconfirmed crash reap can
-	// keep the loop alive after the suite and its fixture cleanup finish.
-	setTimeout(() => process.exit(process.exitCode ?? 0), 50);
 });

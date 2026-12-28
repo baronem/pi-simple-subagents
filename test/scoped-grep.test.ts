@@ -37,6 +37,18 @@ exec ${quote(rg)} "$@"
 	return { cwd, log, findRg: async () => bin };
 }
 
+test("glob narrows an explicit file without expanding read grants", async (t) => {
+	const { cwd, log, findRg } = await fixture(t);
+	await writeFile(join(cwd, "demo.txt"), "needle\n");
+	await writeFile(join(cwd, "secret.txt"), "needle\n");
+	const tool = scopedGrep(cwd, compileFilePolicy({ read: ["demo.txt"] }, cwd), findRg);
+	for (const [path, glob] of [["demo.txt", "*.md"], ["secret.txt", "*.txt"]]) {
+		assert.equal((await grep(tool, cwd, { path, glob, pattern: "needle" })).text, "No matches found");
+	}
+	await assert.rejects(readFile(log), { code: "ENOENT" });
+	assert.match((await grep(tool, cwd, { path: "demo.txt", glob: "*.txt", pattern: "needle" })).text, /needle/);
+});
+
 test("real discovery filters aliases on both spellings and never searches child symlinks or FIFOs", async (t) => {
 	const { cwd, log, findRg } = await fixture(t);
 	const root = join(cwd, "real");
@@ -49,7 +61,7 @@ test("real discovery filters aliases on both spellings and never searches child 
 	await symlink("canonical.txt", join(root, "file-link.txt"));
 	await symlink("sub", join(root, "dir-link"));
 	execFileSync("mkfifo", [join(root, "fifo.txt")]);
-	const deny = compileFilePolicy({ readScope: { denylist: ["real/canonical.txt", "alias/lexical.txt", "real/.ignore"] } }, cwd);
+	const deny = compileFilePolicy({ read: ["**", "!real/canonical.txt", "!alias/lexical.txt", "!real/.ignore"] }, cwd);
 	const tool = scopedGrep(cwd, deny, findRg);
 	const result = await grep(tool, cwd, { path: "alias", pattern: "needle" });
 	assert.deepEqual(result.text.split("\n").sort(), [".hidden.txt", "public.txt", "sub/regular.txt"].map((file) => `${file}:1: needle`));
@@ -61,7 +73,7 @@ test("real discovery filters aliases on both spellings and never searches child 
 	assert.equal((await grep(tool, cwd, { path: "alias", glob: "./ignored.txt", pattern: "needle" })).text, "ignored.txt:1: needle");
 	assert.equal((await grep(tool, cwd, { path: "alias", glob: "./canonical.txt", pattern: "needle" })).text, "No matches found");
 
-	const allow = compileFilePolicy({ readScope: { allowlist: ["alias/*.txt", "real/public.txt"] } }, cwd);
+	const allow = compileFilePolicy({ read: ["alias/*.txt", "real/public.txt"] }, cwd);
 	assert.equal((await grep(scopedGrep(cwd, allow, findRg), cwd, { path: "alias", pattern: "needle" })).text, "public.txt:1: needle");
 	await symlink("public.txt", join(root, "public-link.txt"));
 	const direct = await grep(tool, cwd, { path: "alias/public-link.txt", pattern: "needle" });
@@ -87,7 +99,7 @@ test("cross-batch match limit reaps a discovery producer that never finishes", a
 	const { cwd, log, findRg } = await fixture(t, hangingDiscovery(288));
 	await Promise.all(Array.from({ length: 288 }, (_, i) => writeFile(join(cwd, `f${i}.txt`),
 		i === 0 || i === 32 ? "before\nneedle\nafter\n" : "irrelevant\n")));
-	const check = compileFilePolicy({ readScope: { allowlist: ["*.txt"] } }, cwd);
+	const check = compileFilePolicy({ read: ["*.txt"] }, cwd);
 	const result = await grep(scopedGrep(cwd, check, findRg), cwd, { pattern: "needle", context: 1, limit: 1 });
 	assert.equal(result.details?.matchLimitReached, 1);
 	assert.match(result.text, /^f0\.txt-1- before\nf0\.txt:2: needle\nf0\.txt-3- after\n\n\[/);
@@ -101,7 +113,7 @@ test("output limit reaps discovery without reaching the match limit", async (t) 
 	const { cwd, findRg } = await fixture(t, hangingDiscovery(32));
 	await Promise.all(Array.from({ length: 32 }, (_, i) => writeFile(join(cwd, `f${i}.txt`),
 		i === 0 ? (`needle ${"x".repeat(480)}\n`).repeat(200) : "irrelevant\n")));
-	const check = compileFilePolicy({ readScope: { allowlist: ["*.txt"] } }, cwd);
+	const check = compileFilePolicy({ read: ["*.txt"] }, cwd);
 	const result = await grep(scopedGrep(cwd, check, findRg), cwd, { pattern: "needle", limit: 1000 });
 	assert.ok(result.details?.truncation?.truncated);
 	assert.equal(result.details?.matchLimitReached, undefined);
@@ -110,7 +122,7 @@ test("output limit reaps discovery without reaching the match limit", async (t) 
 
 test("invalid discovery operands fail closed before content search", async (t) => {
 	const { cwd, log, findRg } = await fixture(t, "printf './safe.txt\\000../outside.txt\\000'; exit 0");
-	const check = compileFilePolicy({ readScope: { denylist: ["secret.txt"] } }, cwd);
+	const check = compileFilePolicy({ read: ["**", "!secret.txt"] }, cwd);
 	await assert.rejects(grep(scopedGrep(cwd, check, findRg), cwd, { pattern: "needle" }), /Invalid relative ripgrep candidate path/);
 	await assert.rejects(readFile(log), { code: "ENOENT" });
 });

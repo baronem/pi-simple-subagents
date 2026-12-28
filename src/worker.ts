@@ -1,16 +1,19 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
-import { SCOPE_ENV, workerPrompt } from "./file-scope.ts";
+import { workerPrompt } from "./file-scope.ts";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { RpcClient, getPackageDir, type JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ActivityPhase } from "./types.ts";
-import { buildWorkerArgs, type WorkerCliSpec } from "./presets.ts";
+import { buildWorkerArgs, MANIFEST_ENV, type WorkerCliSpec } from "./worker-loadout.ts";
 import {
 	identityStale,
 	isRunning,
 	listDescendantsStrict,
+	listOwnedProcesses,
+	readProcStat,
 	procIdentity,
 	signalPid,
 	waitForPidsGone,
@@ -29,35 +32,15 @@ export interface WorkerActivityUpdate {
 
 export interface WorkerCallbacks {
 	onActivity(update: WorkerActivityUpdate): void;
+	onCleanupIndeterminate?(message: string): void;
 	/** A dispatched run ended unexpectedly; only `done` confirms cleanup. */
 	onUnexpectedExit?(outcome: { kind: "failed"; message: string }): void;
 }
 
-export type WorkerStartupFailure = "model_unavailable";
-
 export type WorkerOutcome =
 	| { kind: "completed"; text: string }
-	| { kind: "failed"; message: string; startupFailure?: WorkerStartupFailure }
+	| { kind: "failed"; message: string; unavailableEntries?: readonly string[] }
 	| { kind: "cancelled"; message: string };
-
-/**
- * Explicit classification for startup failures caused by the selected
- * provider/model being unavailable in this worker (e.g. a provider only
- * registered by an extension loaded in the primary). The supervisor uses
- * this — not broad error-text matching — to decide on its one fallback.
- */
-export function isModelUnavailableFailure(text: string): boolean {
-	return (
-		/unknown provider/i.test(text) ||
-		/unknown model/i.test(text) ||
-		/model not found/i.test(text) ||
-		/no such model/i.test(text) ||
-		/model [^\n]*\bnot (found|available|registered|known)\b/i.test(text) ||
-		/provider [^\n]*\bnot (found|available|registered|known)\b/i.test(text) ||
-		/unable to (load|resolve) [^\n]*model/i.test(text) ||
-		/no model (found|available|configured)/i.test(text)
-	);
-}
 
 export const CANCELLED_MESSAGE = "The worker was cancelled before it finished.";
 
@@ -79,6 +62,8 @@ export interface WorkerAdapter {
 }
 
 export interface RpcWorkerOptions {
+	/** Test seam for platforms without an isolated process session. */
+	isolateProcess?: boolean;
 	cliPath?: string;
 	abortTimeoutMs?: number;
 	settleGraceMs?: number;
@@ -201,16 +186,19 @@ class RpcWorkerHandle implements WorkerHandle {
 	private settledObserved = false;
 	private skipClientStop = false;
 	private snapshotSucceeded = false;
+	private ownedSession = false;
+	private cleanupIndeterminate = false;
 	private readonly trackedDescendants = new Set<number>();
 	private readonly pidIdentities = new Map<number, string>();
 	private opChain: Promise<unknown> = Promise.resolve();
-	private readonly scopeReady?: { dir: string; marker: string; token: string };
+	private readonly scopeReady: { dir: string; marker: string; token: string };
 
 	constructor(spec: WorkerLaunchSpec, callbacks: WorkerCallbacks, options: RpcWorkerOptions) {
 		this.spec = spec;
 		this.callbacks = callbacks;
 		this.options = {
 			cliPath: options.cliPath,
+			isolateProcess: options.isolateProcess ?? true,
 			abortTimeoutMs: options.abortTimeoutMs ?? 1000,
 			settleGraceMs: options.settleGraceMs ?? 2000,
 			stopTimeoutMs: options.stopTimeoutMs ?? 1500,
@@ -232,19 +220,19 @@ class RpcWorkerHandle implements WorkerHandle {
 		});
 
 		const cliPath = options.cliPath ?? resolvePiCliPath(safePackageDir(), process.argv[1]);
-		if (spec.filePolicy) {
-			const dir = mkdtempSync(join(tmpdir(), "pss-scope-"));
-			this.scopeReady = { dir, marker: join(dir, "ready"), token: randomUUID() };
-		}
+		const dir = mkdtempSync(join(tmpdir(), "pss-worker-"));
+		this.scopeReady = { dir, marker: join(dir, "ready"), token: randomUUID() };
+		const launcher = cliPath && this.options.isolateProcess ? fileURLToPath(new URL("./worker-launch.cjs", import.meta.url)) : cliPath;
 		this.client = new RpcClient({
-			cliPath,
-			cwd: spec.cwd,
-			provider: spec.provider,
-			model: spec.modelId,
-			args: buildWorkerArgs(spec),
-			...(this.scopeReady && { env: { [SCOPE_ENV]: JSON.stringify({
-				type: spec.type, policy: spec.filePolicy, marker: this.scopeReady.marker, token: this.scopeReady.token,
-			}) } }),
+			cliPath: launcher, cwd: spec.cwd, provider: spec.provider, model: spec.modelId, args: buildWorkerArgs(spec),
+			env: {
+				...(launcher !== cliPath && { PI_SIMPLE_SUBAGENTS_CLI: cliPath! }),
+				PI_SIMPLE_SUBAGENTS_OWNER: this.scopeReady.token,
+				[MANIFEST_ENV]: JSON.stringify({
+					...spec.loadout, marker: this.scopeReady.marker, token: this.scopeReady.token,
+					expected: { provider: spec.provider, modelId: spec.modelId, thinking: spec.thinking },
+				}),
+			},
 		});
 		this.client.onEvent((event) => this.handleEvent(event));
 		void this.run(cliPath);
@@ -255,7 +243,7 @@ class RpcWorkerHandle implements WorkerHandle {
 	}
 
 	private finish(outcome: WorkerOutcome): void {
-		if (this.doneResolved) return;
+		if (this.doneResolved || this.cleanupIndeterminate) return;
 		this.doneResolved = true;
 		this.resolveDone(this.unexpectedExit ?? outcome);
 	}
@@ -335,6 +323,8 @@ class RpcWorkerHandle implements WorkerHandle {
 		if (proc.pid) {
 			const identity = procIdentity(proc.pid);
 			if (identity) this.pidIdentities.set(proc.pid, identity);
+			const stat = readProcStat(proc.pid);
+			if (stat?.session === proc.pid && stat.starttime === identity) this.ownedSession = true;
 		}
 		if (proc.exitCode !== null || proc.signalCode !== null) {
 			this.observeExit(proc.exitCode, proc.signalCode);
@@ -363,11 +353,14 @@ class RpcWorkerHandle implements WorkerHandle {
 		}
 	}
 
-	private startupModelUnavailable(detail: string, error: unknown): boolean {
-		// A scoped extension error is not a model error even if a dependency's
-		// diagnostic happens to contain wording used by model selection.
-		if (this.scopeReady && /Failed to load extension/i.test(this.client.getStderr())) return false;
-		return isModelUnavailableFailure(`${detail}\n${error instanceof Error ? error.message : String(error)}`);
+	private startupFailure(message: string): WorkerOutcome {
+		if (this.cancelRequested) return { kind: "cancelled", message: CANCELLED_MESSAGE };
+		// Pi treats a broken -e entry as fatal, even when its tools are optional.
+		// Only its path-specific load diagnostics qualify for dropping that entry.
+		const stderr = this.client.getStderr();
+		const paths = this.spec.loadout.access === "inherit"
+			? this.spec.loadout.entries.filter((path) => stderr.includes(`Failed to load extension "${path}":`)) : [];
+		return { kind: "failed", message, ...(paths.length && { unavailableEntries: paths }) };
 	}
 
 	private async run(cliPath: string | undefined): Promise<void> {
@@ -382,21 +375,14 @@ class RpcWorkerHandle implements WorkerHandle {
 				return;
 			}
 			try {
-				await this.client.start();
+				const started = this.client.start();
+				this.watchChildProcess();
+				await started;
 			} catch (error) {
 				this.resolveStartSettled();
 				await this.reap();
 				const detail = stderrExcerpt(this.client, error instanceof Error ? error.message : String(error));
-				const unavailable = this.startupModelUnavailable(detail, error);
-				this.finish(
-					this.cancelRequested
-						? { kind: "cancelled", message: CANCELLED_MESSAGE }
-						: {
-								kind: "failed",
-								message: `Worker failed to start (model ${this.spec.provider}/${this.spec.modelId}): ${detail}`,
-								...(unavailable ? { startupFailure: "model_unavailable" as const } : {}),
-							},
-				);
+				this.finish(this.startupFailure(`Worker failed to start (model ${this.spec.provider}/${this.spec.modelId}): ${detail}`));
 				return;
 			}
 			this.watchChildProcess();
@@ -408,50 +394,36 @@ class RpcWorkerHandle implements WorkerHandle {
 				return;
 			}
 
-			// Verify the actual selected model before prompting; never prompt a substitute.
+			let active: string[];
+			let missing: string[];
+			let stateRead = false;
 			try {
 				const state = await this.client.getState();
-				if (this.scopeReady) {
-					let ready = false;
-					try { ready = readFileSync(this.scopeReady.marker, "utf8") === this.scopeReady.token; } catch { /* not ready */ }
-					if (!ready) {
-						await this.reap();
-						this.finish(this.cancelRequested ? { kind: "cancelled", message: CANCELLED_MESSAGE } : {
-							kind: "failed",
-							message: `Worker failed to start: file scope guard did not confirm activation. ${stderrExcerpt(this.client, "Check the worker extension and its dependencies.")}`,
-						});
-						return;
-					}
-				}
-				const actual = state.model ? `${state.model.provider}/${state.model.id}` : undefined;
+				stateRead = true;
+				this.checkOwnership();
 				const expected = `${this.spec.provider}/${this.spec.modelId}`;
-				if (actual !== expected) {
-					await this.reap();
-					this.finish(
-						this.cancelRequested
-							? { kind: "cancelled", message: CANCELLED_MESSAGE }
-							: {
-									kind: "failed",
-									message: `Worker failed to start: expected model ${expected} but Pi selected ${actual ?? "no model"}.`,
-									// Pi could not select the requested model in this worker.
-									startupFailure: "model_unavailable",
-								},
-					);
-					return;
-				}
+				const actual = state.model ? `${state.model.provider}/${state.model.id}` : undefined;
+				if (actual !== expected || state.thinkingLevel !== this.spec.thinking) throw new Error(`Expected ${expected} at ${this.spec.thinking}; Pi selected ${actual ?? "no model"} at ${state.thinkingLevel}.`);
+				const access = this.spec.loadout.access === "inherit" ? "inherit" : "explicit";
+				const ready = JSON.parse(readFileSync(this.scopeReady.marker, "utf8"));
+				if (ready?.token !== this.scopeReady.token || ready.access !== access) throw new Error("Invalid worker readiness marker.");
+				if (ready.error) throw new Error(String(ready.error));
+				const desired = Object.keys(this.spec.loadout.sources);
+				if (!Array.isArray(ready.active) || !Array.isArray(ready.missing) ||
+					ready.active.some((name: unknown) => typeof name !== "string" || !desired.includes(name)) ||
+					ready.missing.some((name: unknown) => typeof name !== "string") ||
+					new Set(ready.active).size !== ready.active.length ||
+					(access === "explicit" && (ready.active.length !== desired.length || ready.missing.length))) throw new Error("Invalid worker tool readiness report.");
+				if (access === "explicit" && desired.some((name) => this.client.getStderr().includes(`Tool "${name}" conflicts with`))) throw new Error("Conflicting worker tool registrations.");
+				active = ready.active;
+				missing = ready.missing;
 			} catch (error) {
 				await this.reap();
-				const detail = stderrExcerpt(this.client, error instanceof Error ? error.message : String(error));
-				const unavailable = this.startupModelUnavailable(detail, error);
-				this.finish(
-					this.cancelRequested
-						? { kind: "cancelled", message: CANCELLED_MESSAGE }
-						: {
-								kind: "failed",
-								message: `Worker failed to start (model ${this.spec.provider}/${this.spec.modelId}): ${detail}`,
-								...(unavailable ? { startupFailure: "model_unavailable" as const } : {}),
-							},
-				);
+				const message = error instanceof Error ? error.message : String(error);
+				const diagnostic = `Worker failed startup verification (${this.spec.provider}/${this.spec.modelId}): ${message}. ${stderrExcerpt(this.client, "")}`;
+				this.finish(!stateRead ? this.startupFailure(diagnostic) : this.cancelRequested
+					? { kind: "cancelled", message: CANCELLED_MESSAGE }
+					: { kind: "failed", message: diagnostic });
 				return;
 			}
 
@@ -469,7 +441,7 @@ class RpcWorkerHandle implements WorkerHandle {
 			this.promptDispatched = true;
 			try {
 				// Plain-text framing keeps slash commands / prompt templates in the task literal.
-				disposition = await this.client.prompt(workerPrompt(this.spec.task, this.spec.filePolicy));
+				disposition = await this.client.prompt(workerPrompt(this.spec.task, this.spec.loadout.access === "inherit" ? undefined : this.spec.loadout.access, active, missing));
 			} catch (error) {
 				await this.reap();
 				this.finish(
@@ -493,11 +465,14 @@ class RpcWorkerHandle implements WorkerHandle {
 
 			await this.settledOrExit;
 
-			const outcome = classifyWorkerResult({
-				cancelRequested: this.cancelRequested,
-				settledAborted: this.settledAborted,
-				lastAssistant: this.lastAssistant,
-			});
+			const violation = this.readSelectionViolation();
+			const outcome = violation
+				? { kind: "failed" as const, message: `Worker model selection violation: ${violation}` }
+				: classifyWorkerResult({
+					cancelRequested: this.cancelRequested,
+					settledAborted: this.settledAborted,
+					lastAssistant: this.lastAssistant,
+				});
 			await this.reap();
 			this.finish(outcome);
 		} catch (error) {
@@ -567,27 +542,52 @@ class RpcWorkerHandle implements WorkerHandle {
 		);
 	}
 
-	/**
-	 * Reap the child, resolving `true` only once cleanup is *confirmed*:
-	 * the root has exited and every tracked descendant is stopped (a zombie
-	 * counts as stopped). Until then this keeps observing and retrying on
-	 * later attempts; `done` therefore never resolves on unconfirmed cleanup.
-	 * Bounded giving-up is the caller's job (supervisor teardown), which
-	 * reports the limitation instead of claiming success.
-	 */
+	/** The promise settles when observation ends, even when `done` must remain pending. */
 	private reap(): Promise<boolean> {
-		if (!this.reapPromise) {
-			this.reapPromise = this.driveReap();
+		return this.reapPromise ??= this.driveReap();
+	}
+
+	private readSelectionViolation(): string | undefined {
+		try {
+			const text = readFileSync(`${this.scopeReady.marker}.violation`, "utf8").trim();
+			return text || undefined;
+		} catch {
+			return undefined;
 		}
-		return this.reapPromise;
+	}
+
+	private checkOwnership(): void {
+		const pid = this.childPid;
+		if (!pid || this.childExited) return;
+		const stat = readProcStat(pid);
+		if (stat?.session === pid && stat.starttime === this.pidIdentities.get(pid)) this.ownedSession = true;
 	}
 
 	private async driveReap(): Promise<boolean> {
-		let confirmed = await this.reapAttempt().catch(() => false);
-		while (!confirmed) {
-			dbg(`reap unconfirmed pid=${this.childPid}; continuing to observe`);
-			await new Promise((resolve) => setTimeout(resolve, this.options.pollMs));
-			confirmed = await this.reapAttempt().catch(() => false);
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const result = await this.reapAttempt().catch(() => "retry" as const);
+			if (result === "confirmed") return true;
+			if (result === "indeterminate") break;
+			if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, this.options.pollMs));
+		}
+		this.cleanupIndeterminate = true;
+		const message = `Worker cleanup could not be confirmed (PID ${this.childPid ?? "unknown"}); stopped cleanup observation and kept its slot occupied.`;
+		try { this.callbacks.onCleanupIndeterminate?.(message); } catch { /* diagnostic only */ }
+		return false;
+	}
+
+	private scanOwned(pid: number): boolean {
+		if (identityStale(pid, this.pidIdentities.get(pid))) return false;
+		// Match the root's session only while that same process is still alive;
+		// after it exits, the inherited ownership marker still finds detached
+		// descendants without risking a reused session id.
+		const session = this.rootRunning(pid) && this.ownedSession ? pid : undefined;
+		const owned = listOwnedProcesses(session, this.scopeReady.token);
+		if (!owned || identityStale(pid, this.pidIdentities.get(pid))) return false;
+		for (const [child, identity] of owned) {
+			if (child === pid) continue;
+			this.trackedDescendants.add(child);
+			this.pidIdentities.set(child, identity);
 		}
 		return true;
 	}
@@ -659,52 +659,38 @@ class RpcWorkerHandle implements WorkerHandle {
 		dbg(`reap exit race done exited=${this.childExited}`);
 	}
 
-	private async reapAttempt(): Promise<boolean> {
+	private async reapAttempt(): Promise<"confirmed" | "retry" | "indeterminate"> {
 		const pid = this.pidNow();
-		dbg(`reap attempt pid=${pid} skipStop=${this.skipClientStop}`);
 		if (!pid) {
-			// Never spawned (or RpcClient already owns a failed start): nothing to confirm.
 			await this.gracefulStop();
-			return true;
+			return "confirmed";
 		}
-		// Snapshot descendants before any operation that could kill the root.
-		// On enumeration failure, retry next attempt with the root still alive:
-		// never kill the root on the basis of a failed listing.
-		if (this.rootRunning(pid)) {
-			if (!(await this.snapshotDescendants(pid))) return false;
-		}
-		await this.gracefulStop();
+		this.checkOwnership();
+		// Capture descendants that detached or changed environment while the root
+		// is still observable. A failed enumeration is not an empty snapshot.
+		if (this.rootRunning(pid) && !(await this.snapshotDescendants(pid)) && this.rootRunning(pid)) return "retry";
+		if (!this.scanOwned(pid)) return "retry";
+		if (this.rootRunning(pid)) await this.gracefulStop();
+		if (!this.scanOwned(pid)) return "retry";
 
-		let rootRunning = this.rootRunning(pid);
-		let alive = this.aliveTracked();
-		if (!rootRunning && alive.length === 0) {
-			if (this.snapshotSucceeded) return true;
-			// Failed startup whose child already exited before any task was
-			// dispatched needs no task-process snapshot.
-			if (!this.promptDispatched) return true;
-			// A dispatched worker disappeared before a successful snapshot:
-			// cleanup stays unconfirmed (no after-the-fact PPID listing).
-			return false;
-		}
-		if (rootRunning) {
-			// Same guard before escalating signals.
-			if (!(await this.snapshotDescendants(pid))) return false;
+		if (this.rootRunning(pid) || this.aliveTracked().length) {
+			for (const child of this.aliveTracked()) signalPid(child, "SIGTERM");
+			if (this.rootRunning(pid)) signalPid(pid, "SIGTERM");
+			await waitForPidsGone([pid, ...this.trackedDescendants], 400);
+			if (!this.scanOwned(pid)) return "retry";
+			for (const child of this.aliveTracked()) signalPid(child, "SIGKILL");
+			if (this.rootRunning(pid)) signalPid(pid, "SIGKILL");
+			await raceTimeout(this.exitPromise, 1500);
+			await waitForPidsGone([pid, ...this.trackedDescendants], 2500);
+			if (!this.scanOwned(pid)) return "retry";
 		}
 
-		for (const child of this.aliveTracked()) signalPid(child, "SIGTERM");
-		if (this.rootRunning(pid)) signalPid(pid, "SIGTERM");
-		await waitForPidsGone([pid, ...this.trackedDescendants], 400);
-		for (const child of this.aliveTracked()) signalPid(child, "SIGKILL");
-		if (this.rootRunning(pid)) signalPid(pid, "SIGKILL");
-		await raceTimeout(this.exitPromise, 1500);
-		await waitForPidsGone([pid, ...this.trackedDescendants], 2500);
-
-		rootRunning = this.rootRunning(pid);
-		alive = this.aliveTracked();
-		const confirmed =
-			!rootRunning && alive.length === 0 && (this.snapshotSucceeded || !this.promptDispatched);
-		dbg(`reap attempt confirmed=${confirmed} rootRunning=${rootRunning} alive=[${alive.join(",")}]`);
-		return confirmed;
+		if (this.rootRunning(pid)) return "retry";
+		if (this.aliveTracked().length) return "retry";
+		// Without an isolated process session, a post-dispatch abrupt exit that
+		// was never snapshotted stays indeterminate even after marker cleanup.
+		if (!this.options.isolateProcess && !this.ownedSession && !this.snapshotSucceeded && this.promptDispatched) return "indeterminate";
+		return "confirmed";
 	}
 }
 

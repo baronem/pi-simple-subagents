@@ -2,13 +2,13 @@ import { constants } from "node:fs";
 import { access, mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
-	createEditToolDefinition, createFindToolDefinition, createGrepToolDefinition,
+	createEditToolDefinition, createFindToolDefinition,
 	createLsToolDefinition, createReadToolDefinition, createWriteToolDefinition,
 	detectSupportedImageMimeTypeFromFile, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { compileFilePolicy, normalizeToolPath, parseFilePolicy, SCOPE_ENV, type CheckFile } from "./file-scope.ts";
+import { compileFilePolicy, normalizeToolPath, parseAccess, type CheckFile } from "./file-scope.ts";
 import { scopedGrep } from "./scoped-grep.ts";
-import { PRESET_TOOLS } from "./presets.ts";
+import { MANIFEST_ENV, type ExpectedSelection, type Loadout } from "./worker-loadout.ts";
 
 function guardedRead(cwd: string, check: CheckFile): ReturnType<typeof createReadToolDefinition> {
 	return {
@@ -75,36 +75,30 @@ function guardedEdit(cwd: string, check: CheckFile): ReturnType<typeof createEdi
 	};
 }
 
+export function readWorkerManifest() {
+ const config = JSON.parse(process.env[MANIFEST_ENV] ?? "null") as (Loadout & { marker: string; token: string; expected: ExpectedSelection }) | null;
+ if (!config || typeof config.marker !== "string" || typeof config.token !== "string" || !config.token ||
+  !config.sources || typeof config.sources !== "object" || !Array.isArray(config.missing) ||
+  !config.expected || typeof config.expected.provider !== "string" || !config.expected.provider ||
+  typeof config.expected.modelId !== "string" || !config.expected.modelId ||
+  typeof config.expected.thinking !== "string" || !config.expected.thinking ||
+  Object.values(config.sources).some((paths) => !Array.isArray(paths) || paths.some((path) => typeof path !== "string"))) {
+  throw new Error("Invalid worker launch manifest.");
+ }
+ return config;
+}
+
 export default function workerFileGuard(pi: ExtensionAPI) {
-	const config = JSON.parse(process.env[SCOPE_ENV] ?? "null");
-	if (!config || !["scout", "research", "edit"].includes(config.type) ||
-		typeof config.marker !== "string" || typeof config.token !== "string" || !config.token ||
-		!config.policy || typeof config.policy !== "object" ||
-		Object.keys(config.policy).some((key) => key !== "readScope" && key !== "writeScope") ||
-		(config.type !== "edit" && Object.hasOwn(config.policy, "writeScope"))) {
-		throw new Error("Missing or invalid worker file scope configuration.");
-	}
-	const type = config.type as "scout" | "research" | "edit";
-	const policy = parseFilePolicy(config.policy, type);
-	if (!policy) throw new Error("Missing effective worker file policy.");
-	const cwd = process.cwd();
-	const check = compileFilePolicy(policy, cwd);
-	pi.registerTool(policy.readScope ? guardedRead(cwd, check) : createReadToolDefinition(cwd));
-	pi.registerTool(policy.readScope ? scopedGrep(cwd, check) : createGrepToolDefinition(cwd));
-	pi.registerTool(createFindToolDefinition(cwd));
-	pi.registerTool(createLsToolDefinition(cwd));
-	if (type === "edit") {
-		pi.registerTool(policy.writeScope ? guardedWrite(cwd, check) : createWriteToolDefinition(cwd));
-		pi.registerTool(guardedEdit(cwd, check));
-	}
-	pi.on("session_start", async (_event, ctx) => {
-		if (ctx.mode !== "rpc" || ctx.cwd !== cwd) throw new Error("Unexpected scoped worker session context.");
-		const intended = [...PRESET_TOOLS[type]];
-		pi.setActiveTools(intended);
-		const active = pi.getActiveTools();
-		if (active.length !== intended.length || intended.some((name) => !active.includes(name))) {
-			throw new Error("Could not activate the exact scoped worker tool set.");
-		}
-		await writeFile(config.marker, config.token, { flag: "wx", mode: 0o600 });
-	});
+ const config = readWorkerManifest();
+ const policy = parseAccess(config.access);
+ const cwd = process.cwd();
+ if (policy !== "inherit") {
+  const check = compileFilePolicy(policy, cwd);
+  pi.registerTool(guardedRead(cwd, check));
+  pi.registerTool(scopedGrep(cwd, check));
+  pi.registerTool(createFindToolDefinition(cwd));
+  pi.registerTool(createLsToolDefinition(cwd));
+  pi.registerTool(guardedWrite(cwd, check));
+  pi.registerTool(guardedEdit(cwd, check));
+ }
 }

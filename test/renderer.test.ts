@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import simpleSubagents from "../index.ts";
@@ -17,6 +20,7 @@ async function renderers() {
 				start = () => handler({ type: event }, {
 					mode: "rpc",
 					hasUI: false,
+					modelRegistry: { find: () => ({ reasoning: false }) },
 					sessionManager: {
 						getSessionDir: () => "/unused",
 						getSessionFile: () => "/unused/session.jsonl",
@@ -28,7 +32,18 @@ async function renderers() {
 		},
 	} as unknown as ExtensionAPI);
 	assert.ok(start);
-	await start();
+	const agentDir = await mkdtemp(join(tmpdir(), "pss-render-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		await mkdir(join(agentDir, "pi-simple-subagents"));
+		await writeFile(join(agentDir, "pi-simple-subagents", "settings.json"), JSON.stringify({ models: { quick: { model: "fixture/model", thinking: "off", description: "Fixture" } } }));
+		await start();
+	} finally {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		await rm(agentDir, { recursive: true, force: true });
+	}
 	const renderCall = tool?.renderCall;
 	const renderResult = tool?.renderResult;
 	assert.ok(renderCall);
@@ -48,7 +63,7 @@ async function renderers() {
 test("subagent call expansion shows the original name and the whole multiline task", async () => {
 	const { call } = await renderers();
 	const name = `long-name-${"x".repeat(150)}-end`;
-	const job = { type: "edit", context: "fresh", name, task: "First step\n\n  Indented step\nFinal step" };
+	const job = { model: "quick", access: { write: ["**"] }, context: "fresh", name, task: "First step\n\n  Indented step\nFinal step" };
 	const args = { action: "start", jobs: [job, job] };
 	assert.equal(call(args, false), "subagent start · 2 jobs");
 	const expanded = call(args, true);

@@ -1,4 +1,4 @@
-import { parseFilePolicy } from "./file-scope.ts";
+import { parseAccess } from "./file-scope.ts";
 import type { SubagentArgs } from "./tool-schema.ts";
 import { ToolError, type ParsedToolInput, type StartJobInput } from "./types.ts";
 
@@ -14,12 +14,11 @@ function requiredString(value: string | undefined, field: string): string {
 
 function parseJob(input: NonNullable<SubagentArgs["jobs"]>[number], index: number): StartJobInput {
 	const path = `jobs[${index}]`;
-	const { type, context } = input;
+	const { context } = input;
 	const name = requiredString(input.name, `${path}.name`);
 	const task = requiredString(input.task, `${path}.task`);
 	try {
-		const filePolicy = parseFilePolicy(input, type);
-		return { name, task, type, context, ...(filePolicy && { filePolicy }) };
+		return { name, task, context, model: requiredString(input.model, `${path}.model`), access: parseAccess(input.access) };
 	} catch (error) {
 		if (error instanceof ToolError && error.code === "invalid_input") throw invalid(`${path}: ${error.message}`);
 		throw error;

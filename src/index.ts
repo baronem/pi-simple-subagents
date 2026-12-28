@@ -6,16 +6,16 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { matchesKey, Text } from "@earendil-works/pi-tui";
 import { SubagentParams, prepareSubagentArguments } from "./tool-schema.ts";
 import { createWorkerFork } from "./forks.ts";
 import { InboxStore, inboxFilePath } from "./inbox.ts";
-import { MAX_ACTIVE_WORKERS } from "./presets.ts";
-import { isThinkingLevel, ToolError, type ThinkingLevel } from "./types.ts";
+import { MAX_ACTIVE_WORKERS, ToolError } from "./types.ts";
 import { parseToolInput } from "./validate.ts";
 import { Supervisor, type DispatchSnapshot } from "./supervisor.ts";
 import { RpcWorkerAdapter } from "./worker.ts";
-import { resolveWebToolsEntry } from "./web-tools.ts";
+import { loadCatalog, type Catalog } from "./settings.ts";
+import { snapshotTools } from "./worker-loadout.ts";
 
 const STATUS_KEY = "pi-simple-subagents";
 
@@ -37,30 +37,23 @@ function successResult(payload: unknown) {
 	};
 }
 
-function defaultThinkingFor(settings: Record<string, unknown>, provider: string, id: string): ThinkingLevel {
-	const perModel = settings.modelThinkingLevels;
-	if (perModel && typeof perModel === "object" && !Array.isArray(perModel)) {
-		const value = (perModel as Record<string, unknown>)[`${provider}/${id}`];
-		if (isThinkingLevel(value)) return value;
-	}
-	if (isThinkingLevel(settings.defaultThinkingLevel)) return settings.defaultThinkingLevel;
-	return "medium";
-}
-
 export default function simpleSubagents(pi: ExtensionAPI) {
 	let supervisor: Supervisor | undefined;
 	let latestCtx: ExtensionContext | undefined;
 	let registered = false;
+	let catalogPromise: Promise<Catalog | undefined> | undefined;
+	let removeInput: (() => void) | undefined;
 
 	const notifyWarning = (message: string) => {
 		try {
-			if (latestCtx?.hasUI) latestCtx.ui.notify(message, "warning");
+			if (latestCtx?.mode === "tui") latestCtx.ui.notify(message, "warning");
+			else process.stderr.write(`${message}\n`);
 		} catch {
 			/* ignore */
 		}
 	};
 
-	const buildSupervisor = (ctx: ExtensionContext): Supervisor => {
+	const buildSupervisor = (ctx: ExtensionContext, catalog: Catalog): Supervisor => {
 		const sessionManager = ctx.sessionManager;
 		const sessionId = sessionManager.getSessionId();
 		const agentDir = getAgentDir();
@@ -77,16 +70,15 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 					},
 					request,
 				),
-			resolveWebToolsEntry: (context) => resolveWebToolsEntry(context),
-			sendNotice: ({ jobId, name, outcome }) => {
+			catalog,
+			sendReminder: (content) => pi.sendMessage({ customType: `${STATUS_KEY}-reminder`, content, display: true }, { triggerTurn: true, deliverAs: "followUp" }),
+			sendNotice: ({ jobId, name, outcome, runtime }) => {
 				pi.sendMessage(
 					{
 						customType: STATUS_KEY,
-						content:
-							`Background subagent "${name}" (${jobId}) finished with outcome: ${outcome}. ` +
-							`Use subagent with action "result" and jobId ${jobId} to read its result.`,
+						content: `Subagent “${name}” (${jobId}) ${outcome} in ${runtime}. Use result with job ID ${jobId} to read the answer.`,
 						display: true,
-						details: { jobId, name, outcome },
+						details: { jobId, name, outcome, runtime },
 					},
 					{ triggerTurn: true, deliverAs: "followUp" },
 				);
@@ -111,7 +103,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 		});
 	};
 
-	const registerToolOnce = () => {
+	const registerToolOnce = (catalog: Catalog) => {
 		if (registered) return;
 		registered = true;
 		pi.registerTool({
@@ -120,14 +112,14 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			description:
 				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. " +
 				`Up to ${MAX_ACTIVE_WORKERS} jobs can occupy slots at once, including jobs that are cancelling. New jobs are rejected at capacity, not queued. ` +
-				'Use "start" with jobs even for one worker, e.g. {"action":"start","jobs":[{"name":"Inspect tests","task":"Find gaps","type":"scout","context":"fresh"}]}. Batch independent tasks; avoid overlapping edits. Use "status" to list active workers and unread results; and "result" or "cancel" with a jobId. ' +
+				'Use "start" with a jobs array even for a single worker. Use "status" for active work and unread results; "result" and "cancel" take a jobId. ' +
 				"Workers share your working directory, run in separate named session forks, and cannot spawn workers.",
 			promptSnippet: "Delegate one-shot tasks to background workers and collect their results.",
 			promptGuidelines: [
-				"Use subagents when the user explicitly asks you to. Otherwise, delegation is optional. Consider it when parallel work would be more efficient, when it would save context, or when you can start work now that you’ll need later. For example, delegate a narrow question that takes a lot of reading to answer, or ask a worker to synthesize a large amount of material into a concise report. These are examples, not limits.",
-				"Choose the narrowest worker type with the tools the task needs. Prefer scout when its tools are sufficient and fresh unless the worker needs the prior conversation. Types describe tool access, not reasoning ability.",
-				"Workers share your working directory. Avoid giving concurrent workers overlapping edits.",
-				"Once you hand off a task with `start`, let the subagent do that work rather than doing it yourself. You can continue with other work, but don’t look for work just to fill the time. If there’s nothing else to do, end your turn without claiming the task is complete. When the completion notice arrives, call `result`. Don’t poll `status` or `result`, or use `sleep` to wait.",
+				`Available worker models: ${[...catalog.models].map(([name, { description }]) => `${name}: ${description}`).join("; ")}`,
+				`Available capabilities: ${[...catalog.capabilities].map(([name, { description }]) => `${name}: ${description}`).join("; ") || "none"}`,
+				"Batch independent tasks, avoid overlapping edits, and do not duplicate work already delegated.",
+				"Wait for the job's completion notice before calling `result`. Do not poll for completion or read the inbox directly.",
 			],
 			parameters: SubagentParams,
 			prepareArguments: prepareSubagentArguments,
@@ -149,25 +141,16 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 				try {
 					switch (input.action) {
 						case "start": {
-							const settings = pi.getSettings() as unknown as Record<string, unknown>;
 							const sessionManager = ctx.sessionManager;
 							const snapshot: DispatchSnapshot = {
 								cwd: ctx.cwd,
 								agentDir: getAgentDir(),
 								sessionDir: sessionManager.getSessionDir(),
 								parentSessionFile: sessionManager.getSessionFile(),
-								primaryModel: ctx.model
-									? {
-											provider: ctx.model.provider,
-											id: ctx.model.id,
-											thinking: ctx.thinkingLevel ?? "medium",
-										}
-									: undefined,
+								inheritedTools: input.jobs.some(({ access }) => access === "inherit") ? snapshotTools(pi.getActiveTools(), pi.getAllTools()) : [],
 								branch: sessionManager.getBranch(),
 								toolCallId,
 								projectTrusted: ctx.isProjectTrusted(),
-								modelExists: (provider, id) => ctx.modelRegistry.find(provider, id) !== undefined,
-								defaultThinkingFor: (provider, id) => defaultThinkingFor(settings, provider, id),
 							};
 							return successResult(current.start(input.jobs, snapshot));
 						}
@@ -285,7 +268,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 		});
 	};
 
-	pi.on("session_start", async (event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		latestCtx = ctx;
 		const sessionManager = ctx.sessionManager;
 		// --no-session (ephemeral) sessions have no session dir/file: never register there.
@@ -298,10 +281,33 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			supervisor = undefined;
 			await previous.shutdown().catch(() => undefined);
 		}
-		supervisor = buildSupervisor(ctx);
-		registerToolOnce();
-		void event;
+		catalogPromise ??= loadCatalog(getAgentDir(), (provider, id) => ctx.modelRegistry.find(provider, id), notifyWarning).catch((error) => {
+			notifyWarning(`Subagent tool unavailable: ${error instanceof Error ? error.message : String(error)}`);
+			return undefined;
+		});
+		const catalog = await catalogPromise;
+		if (!catalog) return;
+		supervisor = buildSupervisor(ctx, catalog);
+		registerToolOnce(catalog);
+		removeInput?.();
+		if (ctx.mode === "tui") removeInput = ctx.ui.onTerminalInput((data) => {
+			// Pi 1.10 has no public queue-cleared event. A key alone can be
+			// consumed by an overlay, and agent_settled.aborted does not distinguish
+			// a retained queue from a cleared one. Only recover on evidenced Escape.
+			const signal = ctx.signal;
+			if (signal && !ctx.isIdle() && matchesKey(data, "escape")) supervisor?.observeEscape(signal);
+			return undefined;
+		});
+
 	});
+
+	pi.on("message_start", (event) => {
+		const message = event.message;
+		if (message.role !== "custom" || message.customType !== STATUS_KEY) return;
+		const id = (message.details as { jobId?: unknown } | undefined)?.jobId;
+		if (typeof id === "string") supervisor?.acknowledge(id);
+	});
+	pi.on("agent_settled", (event) => { supervisor?.settled(event.aborted); });
 
 	// Defensive: rejected actions must reach the model as tool errors even if a
 	// runtime path drops `isError` from the direct result.
@@ -318,6 +324,8 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		latestCtx = ctx;
+		removeInput?.();
+		removeInput = undefined;
 		const current = supervisor;
 		supervisor = undefined;
 		if (current) await current.shutdown();

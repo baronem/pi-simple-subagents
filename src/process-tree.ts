@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -49,6 +49,31 @@ export async function listDescendantsStrict(rootPid: number): Promise<number[] |
 	}
 }
 
+/** A session ID survives reparenting and changes to a child's process group. */
+export function listOwnedProcesses(session: number | undefined, token: string): Map<number, string> | undefined {
+	const owned = new Map<number, string>();
+	const marker = Buffer.from(`\0PI_SIMPLE_SUBAGENTS_OWNER=${token}\0`);
+	try {
+		for (const name of readdirSync("/proc")) {
+			if (!/^\d+$/.test(name)) continue;
+			const pid = Number(name);
+			const stat = readProcStat(pid);
+			if (!stat || stat.state === "Z") continue;
+			let matches = session !== undefined && stat.session === session;
+			// Pi's Bash tool starts a detached session. Identify those descendants
+			// via the inherited nonce even if they have already been reparented.
+			if (!matches) {
+				try {
+					const env = readFileSync(`/proc/${pid}/environ`);
+					matches = Buffer.concat([Buffer.from([0]), env]).includes(marker);
+				} catch { /* unrelated or gone; ownership cannot be inferred from this PID */ }
+			}
+			if (matches && procIdentity(pid) === stat.starttime) owned.set(pid, stat.starttime);
+		}
+		return owned;
+	} catch { return undefined; }
+}
+
 export async function listDescendants(rootPid: number): Promise<number[]> {
 	return (await listDescendantsStrict(rootPid)) ?? [];
 }
@@ -65,6 +90,7 @@ export function isAlive(pid: number): boolean {
 export interface ProcStat {
 	state: string;
 	ppid: number;
+	session: number;
 	/** Field 22 of /proc/<pid>/stat: identifies a pid incarnation. */
 	starttime: string;
 }
@@ -77,8 +103,9 @@ export function parseProcStat(text: string): ProcStat | undefined {
 	// rest[0] is field 3 (state); starttime is field 22 -> rest[19].
 	if (rest.length < 20) return undefined;
 	const ppid = Number(rest[1]);
-	if (!Number.isInteger(ppid)) return undefined;
-	return { state: rest[0]!, ppid, starttime: rest[19]! };
+	const session = Number(rest[3]);
+	if (!Number.isInteger(ppid) || !Number.isInteger(session)) return undefined;
+	return { state: rest[0]!, ppid, session, starttime: rest[19]! };
 }
 
 export function readProcStat(pid: number): ProcStat | undefined {

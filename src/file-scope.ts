@@ -3,11 +3,8 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import picomatch from "picomatch";
-import { ToolError, type FilePolicy, type FileRule, type WorkerType } from "./types.ts";
-
-export const SCOPE_ENV = "PI_SIMPLE_SUBAGENTS_FILE_SCOPE";
-const fields = ["readScope", "writeScope"] as const;
-export const FULL_SCOPE_ERROR = "`full` workers can’t enforce file scopes: Bash, MCP, and codemode can bypass them. Use `scout` or `research` for scoped reads, or `edit` for scoped writes.";
+import { ToolError, type Access, type FilePolicy } from "./types.ts";
+const fields = ["read", "write"] as const;
 
 function invalid(message: string): never {
 	throw new ToolError("invalid_input", message);
@@ -22,110 +19,94 @@ function compile(pattern: string, field: string): RegExp {
 	}
 }
 
-function parseRule(value: unknown, field: string): FileRule {
-	const badRule = () => invalid(`Field "${field}" must be an object with exactly one non-empty allowlist or denylist.`);
-	if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return badRule();
-	const keys = Reflect.ownKeys(value);
-	const mode = keys[0];
-	if (keys.length !== 1 || (mode !== "allowlist" && mode !== "denylist")) return badRule();
-	const entries: unknown = (value as Record<string, unknown>)[mode];
-	if (!Array.isArray(entries) || !entries.length) return badRule();
-	const patterns = Array.from(entries, (pattern: unknown, index) => {
-		if (typeof pattern !== "string" || !pattern.length || pattern.includes("\0")) {
-			return invalid(`Invalid ${field}.${mode} entry ${index + 1}: expected a non-empty path string without NUL.${typeof pattern === "string" ? ` Pattern: ${JSON.stringify(pattern)}.` : ""}`);
-		}
-		compile(pattern, field);
-		return pattern;
-	});
-	return Object.freeze({ [mode]: Object.freeze(patterns) }) as FileRule;
+function validateWildcardSyntax(body: string, pattern: string, field: string): void {
+ if (!picomatch.scan(body, { nonegate: true }).isGlob) return;
+ if (body.includes("//")) {
+  invalid(`Invalid ${field} wildcard pattern ${JSON.stringify(pattern)}: repeated "/" separators are not allowed.`);
+ }
+ let rest = body;
+ while (rest.startsWith("./") || rest.startsWith("../")) {
+  rest = rest.slice(rest.startsWith("./") ? 2 : 3);
+ }
+ if (rest.split("/").some((segment) => segment === "." || segment === "..")) {
+  invalid(`Invalid ${field} wildcard pattern ${JSON.stringify(pattern)}: interior "." or ".." segments are not allowed.`);
+ }
 }
 
-export function parseFilePolicy(input: Record<string, unknown>, type: WorkerType): FilePolicy | undefined {
-	if (type === "full" && fields.some((field) => Object.hasOwn(input, field))) invalid(FULL_SCOPE_ERROR);
-	const policy: { readScope?: FileRule; writeScope?: FileRule } = {};
-	for (const field of fields) {
-		if (!Object.hasOwn(input, field)) continue;
-		const rule = parseRule(input[field], field);
-		if (field === "readScope" || type === "edit") policy[field] = rule;
-	}
-	return Object.keys(policy).length ? Object.freeze(policy) : undefined;
+export function parseAccess(value: unknown): Access {
+ if (value === "inherit") return value;
+ if (!value || typeof value !== "object" || Array.isArray(value)) return invalid("Expected an access object or inherit.");
+ const entries = Object.entries(value);
+ if (!entries.length) return invalid("Access must not be empty.");
+ const result: Record<string, readonly string[]> = {};
+ for (const [field, list] of entries) {
+  if (!["read", "write", "enable"].includes(field) || !Array.isArray(list) || !list.length) return invalid(`Invalid access.${field}.`);
+  const patterns = Array.from(list, (pattern: unknown, index) => {
+   if (typeof pattern !== "string" || !pattern.length || pattern.includes("\0") || (field === "enable" && !pattern.trim())) return invalid(`Invalid access.${field}[${index}].`);
+   if (field !== "enable") {
+    const body = pattern.startsWith("!") ? pattern.slice(1) : pattern;
+    if (!body) return invalid(`Empty exclusion in access.${field}[${index}].`);
+    validateWildcardSyntax(body, pattern, field);
+    compile(body, field);
+   }
+   return pattern;
+  });
+  if (field !== "enable" && !patterns.some((pattern) => !pattern.startsWith("!"))) return invalid(`access.${field} requires a positive pattern.`);
+  result[field] = Object.freeze(patterns);
+ }
+ return Object.freeze(result);
 }
 
-function ruleParts(rule: FileRule) {
-	return "allowlist" in rule ? ["allowlist", rule.allowlist] as const : ["denylist", rule.denylist] as const;
-}
-
-export function workerPrompt(task: string, policy?: FilePolicy): string {
-	const delegated = `Delegated task:\n${task}`;
-	if (!policy) return delegated;
-	const rules = fields.flatMap((field) => {
-		const rule = policy[field];
-		if (!rule) return [];
-		const [mode, patterns] = ruleParts(rule);
-		return [`${field === "readScope" ? "Read" : "Write"} ${mode}: ${JSON.stringify(patterns)}`];
-	});
-	return rules.length ? `File scope for this job\n${rules.join("\n")}\nRelative patterns are based on your working directory.\n\n${delegated}` : delegated;
+export function workerPrompt(task: string, policy: FilePolicy | undefined, tools: readonly string[], missing: readonly string[]): string {
+ const briefing = policy
+  ? `Read rules: ${policy.read ? JSON.stringify(policy.read) : "none"}\nWrite rules: ${policy.write ? JSON.stringify(policy.write) : "none"}\nRelative globs start at your working directory; exclusions win. These rules govern built-in file operations only.\nAdditional tools: ${tools.filter((name) => !["read","write","edit","grep","find","ls"].includes(name)).join(", ") || "none"}`
+  : `Inherited access; no job-level file globs apply. Available parent tools: ${tools.join(", ") || "none"}.${missing.length ? ` Unavailable: ${missing.join(", ")}.` : ""}`;
+ return `${briefing}\n\nDelegated task:\n${task}`;
 }
 
 export class ScopeDenied extends Error {}
 type Operation = "read" | "write" | "edit" | "grep";
 
 export function compileFilePolicy(policy: FilePolicy, cwd: string) {
-	const rules = fields.flatMap((field) => {
-		const rule = policy[field];
-		if (!rule) return [];
-		const [mode, patterns] = ruleParts(rule);
-		const matches = patterns.map((pattern) => {
-			// Exact paths can spell a normalized target with redundant segments.
-			// Do not normalize raw glob syntax or escaped separators.
-			if (!/[\\|]/.test(pattern) && !picomatch.scan(pattern, { nonegate: true }).isGlob) {
-				pattern = normalize(pattern);
-				if (pattern !== "/") pattern = pattern.replace(/\/$/, "");
-			}
-			if (isAbsolute(pattern)) {
-				const regex = compile(pattern, field);
-				return (path: string) => regex.test(path);
-			}
-			// Match relative to a literal anchor, not a glob containing the cwd.
-			// Only an explicit leading ../ can move that anchor outside the cwd.
-			let anchor = cwd;
-			while (pattern.startsWith("./") || pattern.startsWith("../")) {
-				if (pattern.startsWith("../")) { anchor = dirname(anchor); pattern = pattern.slice(3); }
-				else pattern = pattern.slice(2);
-			}
-			const regex = compile(pattern || ".", field);
-			return (path: string) => {
-				const name = relative(anchor, path);
-				return !isAbsolute(name) && name !== ".." && !name.startsWith("../") && regex.test(name || ".");
-			};
-		});
-		return [{ field, mode, matches }];
-	});
-	const blocked = ({ mode, matches }: typeof rules[number], target: string) =>
-		matches.some((match) => match(target)) === (mode === "denylist");
-	const readRule = rules.find(({ field }) => field === "readScope");
-	const checkFile = async (operation: Operation, path: string, display = path): Promise<string> => {
-		const applicable = rules.filter(({ field }) => operation === "edit" || (field === "readScope" ? operation !== "write" : operation === "write"));
-		const check = (target: string) => {
-			const rule = applicable.find((rule) => blocked(rule, target));
-			if (!rule) return;
-			const { field, mode } = rule;
-			const access = field === "readScope" ? "read" : "write";
-			const why = mode === "denylist" ? `that path matches this job’s ${access} denylist` : `this job’s ${access} allowlist does not permit that path`;
-			throw new ScopeDenied(`Cannot ${operation} ${JSON.stringify(display)}: ${why}. This restriction is intentional. Do not try to bypass it. If you cannot finish within scope, report what was blocked and why you need it in your result for the agent that delegated the task.`);
-		};
-		if (!applicable.length) return path;
-		check(path);
-		const target = await resolveFileTarget(path);
-		check(target);
-		return target;
-	};
-	return Object.assign(checkFile, {
-		// For a canonical root and a no-follow directory walk, neither spelling
-		// needs per-file filesystem resolution. Do not use this for direct I/O.
-		allowsDiscoveredRead: (requested: string, canonical: string) => !readRule ||
-			(!blocked(readRule, requested) && (requested === canonical || !blocked(readRule, canonical))),
-	});
+ const [read, write] = fields.map((field) => {
+  const rules = (policy[field] ?? []).map((glob) => {
+   const exclude = glob.startsWith("!");
+   let pattern = exclude ? glob.slice(1) : glob;
+   validateWildcardSyntax(pattern, glob, field);
+   if (!/[\\|]/.test(pattern) && !picomatch.scan(pattern, { nonegate: true }).isGlob) {
+    pattern = normalize(pattern);
+    if (pattern !== "/") pattern = pattern.replace(/\/$/, "");
+   }
+   if (isAbsolute(pattern)) {
+    const regex = compile(pattern, field);
+    return { exclude, match: (path: string) => regex.test(path) };
+   }
+   let anchor = cwd;
+   while (pattern.startsWith("./") || pattern.startsWith("../")) {
+    if (pattern.startsWith("../")) { anchor = dirname(anchor); pattern = pattern.slice(3); }
+    else pattern = pattern.slice(2);
+   }
+   const regex = compile(pattern || ".", field);
+   return { exclude, match: (path: string) => {
+    const name = relative(anchor, path);
+    return !isAbsolute(name) && name !== ".." && !name.startsWith("../") && regex.test(name || ".");
+   } };
+  });
+  return (path: string) => rules.some((rule) => !rule.exclude && rule.match(path)) &&
+   !rules.some((rule) => rule.exclude && rule.match(path));
+ });
+ const checkFile = async (operation: Operation, path: string, display = path): Promise<string> => {
+  const permits = (operation === "read" || operation === "grep" ? read : write)!;
+  const deny = () => { throw new ScopeDenied(`Cannot ${operation} ${JSON.stringify(display)}: outside this job’s file grants. Do not try to bypass this restriction; report blocked work in your result.`); };
+  if (!permits(path)) deny();
+  const target = await resolveFileTarget(path);
+  if (!permits(target)) deny();
+  return target;
+ };
+ return Object.assign(checkFile, {
+  hasRead: Boolean(policy.read),
+  allowsDiscoveredRead: (requested: string, canonical: string) => read!(requested) && read!(canonical),
+ });
 }
 
 export type CheckFile = ReturnType<typeof compileFilePolicy>;

@@ -1,59 +1,41 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { prepareSubagentArguments, type SubagentArgs } from "../src/tool-schema.ts";
+import test from "node:test";
+import { prepareSubagentArguments } from "../src/tool-schema.ts";
 import { parseToolInput } from "../src/validate.ts";
-import { CONTEXT_MODES, ToolError, WORKER_TYPES } from "../src/types.ts";
 
-const job = { name: "Trace cache", task: "Find it.", type: "scout", context: "fresh" } as const;
-const batch = (...jobs: NonNullable<SubagentArgs["jobs"]>) => ({ action: "start" as const, jobs });
+const job = { name: "Review", task: "Read a file", model: "quick", context: "fresh", access: { read: ["**", "!private/**"] } };
+const start = (jobs: unknown[]) => ({ action: "start", jobs });
+const parse = (raw: unknown) => parseToolInput(prepareSubagentArguments(raw));
 
-test("preparation preserves valid input by identity; parsing normalizes jobs in order", () => {
-	const raw = batch({ ...job, name: "  Trace cache ", task: " Find it. " }, { ...job, type: "edit" });
-	assert.equal(prepareSubagentArguments(raw), raw);
-	assert.deepEqual(parseToolInput(raw), batch(job, { ...job, type: "edit" }));
-	for (const type of WORKER_TYPES) {
-		for (const context of CONTEXT_MODES) {
-			const args = batch({ ...job, type, context });
-			assert.equal(prepareSubagentArguments(args), args);
-			assert.deepEqual(parseToolInput(args), args);
-		}
-	}
+test("strict wire requires independent context, access and model", () => {
+ for (const invalid of [{ ...job, model: undefined }, { ...job, model: 3 }, { ...job, type: "scout" }, ...[null, undefined, {}, true, "all", [], { read: ["**", 2] }, { write: [] }].map((access) => ({ ...job, access }))]) {
+  assert.throws(() => parse(start([job, invalid])), /\/jobs\/1/);
+ }
+ assert.deepEqual(parse(start([job, { ...job, access: "inherit" }, { ...job, access: { enable: ["web"] } }])), start([job, { ...job, access: "inherit" }, { ...job, access: { enable: ["web"] } }]));
 });
 
-test("malformed root, jobs, and fields fail preparation without coercion", () => {
-	for (const raw of [null, "start", [], {}, { action: "wait" }, { action: "toString" },
-		{ action: "__proto__" }, { action: "constructor" }, { action: "cancel", jobId: 42 },
-		{ action: "result", jobId: "" }, { action: "result", name: "x" }, { action: "start", ...job },
-		...[job, [], Array(6).fill(job), [job, null], [{ name: "incomplete" }],
-			...Object.entries({ name: "", task: "", type: "boss", context: "sticky", action: "start" })
-				.map(([key, value]) => [job, { ...job, [key]: value }]),
-		].map((jobs) => ({ action: "start", jobs }))]) {
-		assert.throws(() => prepareSubagentArguments(raw), (error: unknown) =>
-			error instanceof Error && !(error instanceof ToolError) && /Invalid subagent arguments/.test(error.message));
-	}
+test("globs and fields fail before admission", () => {
+ for (const read of [["!a"], ["**", "!"], ["**", "[x"], ["**", "a\0b"]]) {
+  assert.throws(() => parse(start([{ ...job, access: { read } }])), /jobs\[0\].*read/);
+ }
+ assert.throws(() => parse({ action: "status", jobId: "x" }), /not allowed/);
+ assert.throws(() => parse({ action: "cancel" }), /jobId/);
+ assert.throws(() => parse({ action: "start" }), /jobs/);
 });
 
-test("status, result and cancel normalize valid action inputs", () => {
-	assert.deepEqual(parseToolInput({ action: "status" }), { action: "status" });
-	assert.deepEqual(parseToolInput({ action: "result", jobId: "abc" }), { action: "result", jobId: "abc" });
-	assert.deepEqual(parseToolInput({ action: "cancel", jobId: " abc " }), { action: "cancel", jobId: "abc" });
-});
-
-test("missing or conflicting action fields are coded errors", () => {
-	for (const input of [
-		{ action: "start" }, { action: "start", jobs: [job], jobId: "x" },
-		{ action: "status", jobId: "abc" }, { action: "status", jobs: [job] },
-		{ action: "result" }, { action: "result", jobId: "abc", jobs: [job] },
-		{ action: "cancel", jobId: "  " }, { action: "cancel", jobId: "abc", jobs: [job] },
-	] satisfies SubagentArgs[]) {
-		assert.throws(() => parseToolInput(prepareSubagentArguments(input)), { code: "invalid_input" });
-	}
-});
-
-test("whitespace-only job fields have indexed semantic diagnostics", () => {
-	for (const key of ["name", "task"]) {
-		assert.throws(() => parseToolInput(batch(job, { ...job, [key]: " " })), {
-			code: "invalid_input", message: new RegExp(`jobs\\[1\\].*${key}`),
-		});
-	}
+test("ambiguous wildcard segments fail admission for both scopes and allow/exclude patterns", () => {
+ const ambiguous = ["!src/../secret*", "!src/./secret*", "!src//secret*", "src/../secret*", "src/./secret*", "src//secret*"];
+ for (const pattern of ambiguous) {
+  for (const field of ["read", "write"] as const) {
+   assert.throws(() => parse(start([{ ...job, access: { [field]: ["**", pattern] } }])), /jobs\[0\].*wildcard/);
+  }
+ }
+ const valid = ["!secret*", "!src/secret*", "!./src/secret*", "!../secret*", "../src/secret*"];
+ for (const pattern of valid) {
+  for (const field of ["read", "write"] as const) {
+   assert.doesNotThrow(() => parse(start([{ ...job, access: { [field]: ["**", pattern] } }])));
+  }
+ }
+ // Exact paths keep their existing normalization behavior.
+ assert.doesNotThrow(() => parse(start([{ ...job, access: { read: ["src/../secret.txt", "src//secret.txt"] } }])));
 });

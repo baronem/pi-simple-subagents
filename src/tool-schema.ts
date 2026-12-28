@@ -1,36 +1,23 @@
-import { Type, type Static, type TLiteral } from "typebox";
+import { Type, type Static } from "typebox";
 import { Check, Errors } from "typebox/value";
-import { MAX_ACTIVE_WORKERS } from "./presets.ts";
-import { CONTEXT_MODES, WORKER_TYPES } from "./types.ts";
+import { MAX_ACTIVE_WORKERS } from "./types.ts";
 
-const PathList = Type.Array(Type.String({ minLength: 1 }), { minItems: 1 });
-const Scope = Type.Union([
-	Type.Object({ allowlist: PathList }, { additionalProperties: false }),
-	Type.Object({ denylist: PathList }, { additionalProperties: false }),
-]);
-
-// Array.map erases tuple length, which TypeBox needs to infer a static union.
-function literals<const Values extends readonly string[]>(values: Values) {
-	return values.map((value) => Type.Literal(value)) as { -readonly [Index in keyof Values]: TLiteral<Values[Index]> };
-}
-
+const list = (description: string) => Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description });
 const StartJobSchema = Type.Object({
-	name: Type.String({ minLength: 1, description: "Short title shown in status and completion notices." }),
-	task: Type.String({ minLength: 1, description: "Instructions for the worker." }),
-	type: Type.Union(literals(WORKER_TYPES), {
-		description: "scout: read, grep, find, and ls. research: scout tools plus websearch and webfetch. " +
-			"edit: scout tools plus write and edit; no shell or web tools. full: read, Bash, write, edit, web tools, MCP, and codemode. " +
-			"scout and research ignore valid write scopes. full rejects either scope.",
-	}),
-	context: Type.Union(literals(CONTEXT_MODES), {
-		description: "fresh: no prior conversation (preferred). inherit: fork the conversation as it was before this call.",
-	}),
-	readScope: Type.Optional({ ...Scope, description: "Filters file reads and grep content, not names from find or ls." }),
-	writeScope: Type.Optional({ ...Scope, description: "Restricts writes. Editing an existing file is subject to both scopes." }),
-}, {
-	additionalProperties: false,
-	description: "Scope paths are absolute or relative to the worker's cwd. Patterns use picomatch; escape literal glob metacharacters. Omitting a scope imposes no restriction on that operation.",
-});
+ name: Type.String({ minLength: 1, description: "Short title shown in status and completion notices." }),
+ task: Type.String({ minLength: 1, description: "Instructions for the worker." }),
+ model: Type.String({ minLength: 1, description: "Required. Select a configured worker model by name. Do not pass a provider/model ID." }),
+ context: Type.Union([Type.Literal("fresh"), Type.Literal("inherit")], {
+  description: '"fresh" starts without parent conversation history. "inherit" forks the parent conversation from before this call. This does not change the worker’s tools or model.',
+ }),
+ access: Type.Union([Type.Literal("inherit"), Type.Object({
+  read: Type.Optional(list("Path globs for read and grep. Omit to grant no file content access through these tools. find and ls can still show names and paths outside these globs. A per-search grep glob can only narrow the set of files searched.")),
+  write: Type.Optional(list("Path globs for edit and write. Omit to grant no writes through these tools. An edit does not need a separate read grant.")),
+  enable: Type.Optional(list("Names of user-configured capabilities to add to this job. A name can enable one tool or several. Use the available names shown in the tool guidance.")),
+ }, { minProperties: 1, additionalProperties: false })], {
+  description: 'Required. Supply a non-empty object with read, write, and/or enable, or "inherit". Inherited access uses the parent’s active tools that are available in the worker, except subagent, without job-level file globs. It does not inherit the conversation or model. File globs use Picomatch. Paths are relative to the worker’s working directory or absolute. Use package.json for one file or src/** for everything under src/. A leading ! excludes matches: ["src/**", "!src/generated/**"] allows src/ except src/generated/. Each supplied list needs at least one allow pattern. Exclusions win regardless of order. Escape glob characters that are part of a literal filename. Both the requested path and its resolved target must pass.',
+ }),
+}, { additionalProperties: false });
 
 // The schema defines the wire shape; parseToolInput enforces action-specific rules.
 export const SubagentParams = Type.Object({

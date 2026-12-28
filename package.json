@@ -1,7 +1,7 @@
 {
   "name": "pi-simple-subagents",
   "version": "0.1.0",
-  "description": "One-shot background subagents for Pi: a single subagent tool with fixed tool presets, durable inbox results, and no nested delegation",
+  "description": "One-shot background subagents for Pi: a single subagent tool with per-job tool access, durable inbox results, and no nested delegation",
   "keywords": [
     "pi-package"
   ],

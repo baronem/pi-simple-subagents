@@ -30,7 +30,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EXTENSION = ROOT / "index.ts"
-WEB_TOOLS = ROOT.parent / "pi-web-tools"
 
 checks = 0
 failures = 0
@@ -223,13 +222,12 @@ def main():
             }}
         }))
         settings = {"defaultProvider": "fixture", "defaultModelId": "fixture-model"}
-        if WEB_TOOLS.exists():
-            settings["packages"] = [str(WEB_TOOLS)]
         (agent / "settings.json").write_text(json.dumps(settings))
-
-        if not WEB_TOOLS.exists():
-            print("skip - TUI phases need the pi-web-tools sibling for full workers", flush=True)
-            return 0
+        config = agent / "pi-simple-subagents"
+        config.mkdir(exist_ok=True)
+        (config / "settings.json").write_text(json.dumps({"models": {"quick": {
+            "model": "fixture/fixture-model", "thinking": "low", "description": "Fixture worker"
+        }}}))
 
         pi = launch_pi("tui1")
         check("TUI started", pi.poll() is None)
@@ -241,12 +239,36 @@ def main():
         check("idle inbox has completed record", any(r.get("outcome") == "completed" for r in all_inboxes().values()), str(all_inboxes()))
         drain(1.5)
 
+        # Escape while the parent is busy drops queued custom follow-ups in Pi.
+        queued_before = notice_count()
+        records_before = len(inbox_for("tui1"))
+        mark = len(state["output"])
+        prompt("delegate-primary type=scout context=fresh task=echo-tools then=escape")
+        check("parent is busy in its Bash tool", wait_screen("sleep 20", mark, "parent Bash tool", 12))
+
+        def saved_while_busy():
+            drain(0.2)
+            return len(inbox_for("tui1")) > records_before
+
+        check("result is saved while its notice is queued", wait_for(saved_while_busy, "saved while busy", 12)
+              and notice_count() == queued_before)
+        send("\x1b")
+
+        def recovered_notice():
+            drain(0.2)
+            return (notice_count() == queued_before + 1
+                    and any(t.count("PRIMARY_RESULT:completed") >= 2 for t in session_texts()))
+
+        check("Escape delivers the dropped notice through a new turn", wait_for(recovered_notice, "recovered notice and result", 12))
+        drain(0.8)
+        check("recovered notice was posted once", notice_count() == queued_before + 1)
+
         # 2) Long worker: widget shows the tool; Escape and picker dismissal preserve it.
         mark = len(state["output"])
         prompt("delegate-primary type=full context=fresh task=bash-gate then=wait")
         check("long worker running", wait_for(sleep_running, "bash-gate sleep running", 30), str(sleep45_pids()))
         elapsed = r"(?:\d+m)?\d+s"
-        worker_row = rf"\[full\] Fixture full · bash · {elapsed} / {elapsed}"
+        worker_row = rf"\[quick\] ● Fixture full · bash · {elapsed} / {elapsed}"
 
         def shows_worker_row():
             drain(0.2)
@@ -293,21 +315,19 @@ def main():
         check("second long worker running", wait_for(sleep_running, "second bash-gate", 30))
         mark = len(state["output"])
         prompt("/tree")
-        check("tree picker opened", wait_screen("bash-gate", mark, "tree picker", 20))
+        check("tree picker opened", wait_screen("Session Tree", mark, "tree picker", 20))
         send("\x1b")
         drain(1.2)
         check("tree dismissal preserved worker", len(sleep45_pids()) > 0)
         notices_before = notice_count()
         mark = len(state["output"])
         prompt("/tree")
-        check("tree picker reopened", wait_screen("bash-gate", mark, "tree picker 2", 20))
-        # Selection starts at the leaf (last row); Down wraps to the first entry.
-        # Committing to a different branch then asks "Summarize branch?":
-        # confirm the default "No summary" with a second Enter.
-        send("\x1b[B")
+        check("tree picker reopened", wait_screen("Session Tree", mark, "tree picker 2", 20))
+        # Page up selects an earlier entry regardless of where the picker starts.
+        send("\x1b[5~")
         drain(0.5)
-        send("\r")
         mark2 = len(state["output"])
+        send("\r")
         if wait_screen("Summarize branch", mark2, "summarize prompt", 10):
             send("\r")
         saved2 = wait_for(lambda: cancelled_count("tui1") >= 2, "second cancelled record after tree", 25)
@@ -347,6 +367,28 @@ def main():
         check("fork destination session file created", wait_for(destination_has_marker, "fork destination file", 30))
 
         # 5) Quit in the destination session exits cleanly.
+        def catalog_probe(stage, expected):
+            mark = len(state["output"])
+            prompt("catalog-probe " + stage)
+            return wait_screen("CATALOG:" + stage + ":" + expected, mark, "catalog " + stage, 15)
+
+        def reload_settings(text):
+            (config / "settings.json").write_text(text)
+            mark = len(state["output"])
+            prompt("/reload")
+            return wait_screen("Reloaded keybindings", mark, "Pi reload", 15)
+
+        check("original catalog is declared before reload", catalog_probe("initial", "true:false:false:true"))
+        updated = {"models": {"freshAlias": {
+            "model": "fixture/fixture-model", "thinking": "low", "description": "New fixture alias"
+        }}, "capabilities": {"freshCapability": {
+            "description": "New fixture capability", "packages": ["git:fixture/not-installed"], "tools": ["lookup"]
+        }}}
+        check("Pi reloads changed config", reload_settings(json.dumps(updated)))
+        check("new names replace old catalog after reload", catalog_probe("updated", "true:true:true:false"))
+        check("malformed settings remove subagent on reload", reload_settings("{") and catalog_probe("malformed", "false:false:false:false"))
+        updated["models"]["freshAlias"]["model"] = "fixture/missing"
+        check("zero valid aliases remove subagent on reload", reload_settings(json.dumps(updated)) and catalog_probe("zero", "false:false:false:false"))
         check("pi exits on /quit", quit_pi())
     finally:
         proc = state["proc"]

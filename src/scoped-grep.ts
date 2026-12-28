@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
-import { basename, delimiter, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import {
 	createGrepToolDefinition, DEFAULT_MAX_BYTES, formatSize, getAgentDir, truncateHead, truncateLine,
 	type GrepToolDetails,
@@ -101,6 +101,7 @@ export function scopedGrep(cwd: string, check: CheckFile, findRg = ripgrep): Ret
 		async execute(_id, { pattern, path, glob, ignoreCase, literal, context, limit }, signal, _update, ctx) {
 			const search = normalizeToolPath(path || ".", ctx?.cwd || cwd);
 			const noMatches = () => ({ content: [{ type: "text" as const, text: "No matches found" }], details: undefined });
+			if (!check.hasRead) return noMatches();
 			const directory = await stat(search).then((info) => info.isDirectory(), () => {
 				throw new Error(`Path not found: ${search}`);
 			});
@@ -117,11 +118,22 @@ export function scopedGrep(cwd: string, check: CheckFile, findRg = ripgrep): Ret
 			}
 			const executable = await findRg();
 			const globArgs = glob ? ["--glob", glob.replace(/^(!?)(?:\.\/)+/, "$1")] : [];
+			if (!directory && globArgs.length) {
+				// rg ignores globs on explicit operands. Match the requested name via
+				// rg's directory filter first, without reading any file contents.
+				let matched = false;
+				await runRg(executable, ["--no-config", "--files", "-0", "--hidden", "--no-ignore", "--follow", "--maxdepth", "1", ...globArgs, "--", "."], dirname(search), signal,
+					async (stdout, stop) => {
+						for await (const record of records(stdout, 0, BATCH_BYTES)) {
+							if (candidateName(record) === basename(search)) { matched = true; stop(); break; }
+						}
+					});
+				if (!matched) return noMatches();
+			}
 
 			const window = context && context > 0 ? Math.min(Math.floor(context), Number.MAX_SAFE_INTEGER) : 0;
 			const maxMatches = Math.max(1, Math.floor(limit ?? 100));
 			const args = ["--no-config", "--json", "--line-number", "--color=never", "--hidden"];
-			if (!directory) args.push(...globArgs);
 			if (ignoreCase) args.push("--ignore-case");
 			if (literal) args.push("--fixed-strings");
 			if (window) args.push("--context", String(window));

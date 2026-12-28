@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { resolveLoadout } from "../src/worker-loadout.ts";
 import { InboxStore } from "../src/inbox.ts";
 import { Supervisor, formatStatusWidget, type DispatchSnapshot } from "../src/supervisor.ts";
 import { CANCELLED_MESSAGE, type WorkerAdapter, type WorkerCallbacks, type WorkerHandle, type WorkerLaunchSpec, type WorkerOutcome } from "../src/worker.ts";
@@ -36,7 +37,7 @@ class FakeHandle implements WorkerHandle {
 		this.callbacks.onUnexpectedExit?.({ kind: "failed", message });
 	}
 	failUnavailable(message: string): void {
-		this.resolveDone({ kind: "failed", message, startupFailure: "model_unavailable" });
+		this.resolveDone({ kind: "failed", message });
 	}
 	activity(phase: "tool" | "responding" | "waiting", tool?: string): void {
 		this.callbacks.onActivity({ phase, tool });
@@ -90,7 +91,12 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, label = "con
 	throw new Error(`timed out waiting for ${label}`);
 }
 
-async function makeHarness(options: { settingsGate?: Promise<void>; autoCancel?: boolean; settings?: Record<string, unknown>; cleanupConfirmTimeoutMs?: number; makeJobId?: () => string; failFork?: string } = {}): Promise<Harness> {
+async function makeHarness(options: {
+	settingsGate?: Promise<void>; autoCancel?: boolean; cleanupConfirmTimeoutMs?: number;
+	makeJobId?: () => string; failFork?: string; reminderMinutes?: number;
+	armReminder?: import("../src/supervisor.ts").SupervisorDeps["armReminder"];
+	sendReminder?: (message: string) => void;
+} = {}): Promise<Harness> {
 	const dir = await mkdtemp(join(tmpdir(), "pss-sup-"));
 	const inbox = new InboxStore(join(dir, "inbox", "main.json"));
 	const adapter = new FakeAdapter();
@@ -107,10 +113,12 @@ async function makeHarness(options: { settingsGate?: Promise<void>; autoCancel?:
 			if (name === options.failFork) throw new Error("fixture fork failed");
 			return { sessionFile: join(dir, "worker.jsonl"), sessionId: "worker-session" };
 		},
-		resolveWebToolsEntry: async () => "/pkg/index.ts",
-		loadSettings: async () => {
+		catalog: { models: new Map([["quick", { provider: "prim", id: "main", thinking: "high", description: "fixture" }]]), capabilities: new Map(), longRunningReminderMinutes: options.reminderMinutes ?? 0 },
+		armReminder: options.armReminder,
+		sendReminder: options.sendReminder,
+		resolveLoadout: async (...args) => {
 			await options.settingsGate;
-			return { settings: (options.settings ?? {}) as never };
+			return resolveLoadout(...args);
 		},
 		cleanupConfirmTimeoutMs: options.cleanupConfirmTimeoutMs ?? 8000,
 		sendNotice: (notice) => {
@@ -145,18 +153,16 @@ async function makeHarness(options: { settingsGate?: Promise<void>; autoCancel?:
 			agentDir: dir,
 			sessionDir: dir,
 			parentSessionFile: "/tmp/parent.jsonl",
-			primaryModel: { provider: "prim", id: "main", thinking: "high" },
+			inheritedTools: [],
 			branch: [],
 			toolCallId: "call-1",
 			projectTrusted: true,
-			modelExists: () => true,
-			defaultThinkingFor: () => "low",
 		}),
 		flush,
 	};
 }
 
-const startInput = { name: "Job", task: "do it", type: "scout" as const, context: "fresh" as const };
+const startInput = { name: "Job", task: "do it", model: "quick", access: { read: ["**"] }, context: "fresh" as const };
 
 async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
 	await assert.rejects(promise, (error: unknown) => {
@@ -263,7 +269,7 @@ test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-
 
 		h.setMono(9000);
 		handle.activity("responding");
-		assert.deepEqual(h.widgetUpdates.at(-1), ["[scout] Job · thinking · 0s / 8s"]);
+		assert.deepEqual(h.widgetUpdates.at(-1), ["[quick] ○ Job · thinking · 0s / 8s"]);
 		assert.equal((await h.supervisor.status()).active[0]?.activity.phase, "responding");
 		handle.activity("tool", "read");
 		let status = await h.supervisor.status();
@@ -274,7 +280,7 @@ test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-
 		h.setMono(14000);
 		status = await h.supervisor.status();
 		assert.equal(status.active[0]?.activity.elapsedSeconds, 5);
-		await waitFor(() => h.widgetUpdates.at(-1)?.[0] === "[scout] Job · read · 5s / 13s", "widget timer refresh");
+		await waitFor(() => h.widgetUpdates.at(-1)?.[0] === "[quick] ○ Job · read · 5s / 13s", "widget timer refresh");
 
 		await expectCode(h.supervisor.result(started.jobId), "result_not_ready");
 
@@ -292,7 +298,10 @@ test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-
 
 		handle.cancelFinish();
 		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 0, "slot freed");
-		assert.equal(h.widgetUpdates.at(-1), undefined, "last slot release clears the widget");
+		assert.deepEqual(h.widgetUpdates.at(-1), ["[quick] ○ Job · finished · 13s total"]);
+		await waitFor(() => h.notices.some((notice) => notice.jobId === started.jobId));
+		h.supervisor.acknowledge(started.jobId);
+		assert.equal(h.widgetUpdates.at(-1), undefined, "acknowledgement clears the widget");
 		const result = await h.supervisor.result(started.jobId);
 		assert.equal(result.outcome, "cancelled");
 		assert.deepEqual(await h.supervisor.result(started.jobId), result, "repeat read returns the same message");
@@ -516,7 +525,7 @@ test("widget hides brief tools, reveals sustained tools, and resets the thinking
 			h.setMono(mono += ms);
 			t.mock.timers.tick(ms);
 		};
-		const row = (activity: string) => assert.deepEqual(h.widgetUpdates.at(-1), [`[scout] Job · ${activity}`]);
+		const row = (activity: string) => assert.deepEqual(h.widgetUpdates.at(-1), [`[quick] ○ Job · ${activity}`]);
 
 		advance(1000);
 		handle.activity("responding");
@@ -543,7 +552,7 @@ test("widget hides brief tools, reveals sustained tools, and resets the thinking
 
 		handle.activity("tool", "write");
 		await h.supervisor.cancel(jobId);
-		row("stopping · 0s / 5s");
+		row("finished · 5s total");
 		await h.supervisor.shutdown();
 		assert.equal(h.widgetUpdates.at(-1), undefined);
 		const updates = h.widgetUpdates.length;
@@ -561,19 +570,19 @@ test("widget formats one row per job in order, with activity and total elapsed",
 	const rows = formatStatusWidget(
 		[
 			{
-				type: "edit",
+				model: "edit", inherited: false,
 				name: "Fix crash worker result",
 				startedMono: 1000,
 				activity: { phase: "responding", startedAt: "", startedMono: 101000 },
 			},
 			{
-				type: "scout",
+				model: "scout", inherited: false,
 				name: fortyChars,
 				startedMono: 90000,
 				activity: { phase: "tool", tool: "grep", startedAt: "", startedMono: 96000 },
 			},
 			{
-				type: "full",
+				model: "full", inherited: false,
 				name: fortyChars + "b",
 				startedMono: 101000,
 				activity: { phase: "waiting", startedAt: "", startedMono: 104000 },
@@ -582,9 +591,9 @@ test("widget formats one row per job in order, with activity and total elapsed",
 		104900,
 	);
 	assert.deepEqual(rows, [
-		"[edit] Fix crash worker result · thinking · 3s / 1m43s",
-		`[scout] ${fortyChars} · grep · 8s / 14s`,
-		`[full] ${"a".repeat(35)}… · waiting · 0s / 3s`,
+		"[edit] ○ Fix crash worker result · thinking · 3s / 1m43s",
+		`[scout] ○ ${fortyChars} · grep · 8s / 14s`,
+		`[full] ○ ${"a".repeat(35)}… · waiting · 0s / 3s`,
 	]);
 	assert.equal(formatStatusWidget([], 104900), undefined);
 });
@@ -635,82 +644,108 @@ test("inherited-name job ids are unknown; malformed inbox surfaces on cancel too
 	}
 });
 
-test("configured model unavailable in worker falls back once to primary model+thinking", async () => {
-	const h = await makeHarness({
-		settings: { scout: { model: "extfixture/ext-model", thinking: "low" } },
-	});
-	h.adapter.unavailableModels.add("ext-model");
+
+test("unknown catalog names reject the whole batch without a slot or worker", async () => {
+	const h = await makeHarness();
 	try {
-		const started = startOne(h, startInput);
-		await waitFor(() => h.adapter.handles.length === 2, "fallback launch");
-		assert.equal(h.adapter.handles[0]?.spec.modelId, "ext-model");
-		assert.equal(h.adapter.handles[0]?.spec.thinking, "low");
-		assert.equal(h.adapter.handles[1]?.spec.provider, "prim");
-		assert.equal(h.adapter.handles[1]?.spec.modelId, "main");
-		assert.equal(h.adapter.handles[1]?.spec.thinking, "high", "fallback ignores configured thinking");
-		h.adapter.handles[1]!.complete("fallback answer");
-		await waitFor(async () => (await h.inbox.readAll())[started.jobId] !== undefined, "inbox record");
-		assert.equal(h.adapter.handles.length, 2, "exactly one fallback attempt");
-		const result = await h.supervisor.result(started.jobId);
-		assert.equal(result.outcome, "completed");
-		assert.equal(result.message, "fallback answer");
-		assert.equal(Object.keys(await h.inbox.readAll()).length, 1);
-	} finally {
-		await h.supervisor.shutdown().catch(() => undefined);
-		await rm(h.dir, { recursive: true, force: true });
-	}
+		for (const entry of [{ ...startInput, model: "missing" }, { ...startInput, access: { enable: ["missing"] } }]) {
+			assert.throws(() => h.supervisor.start([startInput, entry], h.snapshot()), { code: "invalid_input" });
+		}
+		assert.equal((await h.supervisor.status()).capacity.occupied, 0);
+		assert.equal(h.adapter.handles.length, 0);
+	} finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
 });
 
-test("failed fallback produces one actionable failed outcome and does not retry again", async () => {
+test("reminders use repeating monotonic intervals and stop on cancellation", async () => {
+	let timer: { callback: () => void; delay: number } | undefined;
+	const reminders: string[] = [];
 	const h = await makeHarness({
-		settings: { scout: { model: "extfixture/ext-model", thinking: "low" } },
+		reminderMinutes: 10,
+		armReminder(callback, delay) { timer = { callback, delay }; return () => { timer = undefined; }; },
+		sendReminder: (message) => reminders.push(message),
 	});
-	h.adapter.unavailableModels.add("ext-model");
-	h.adapter.unavailableModels.add("main");
 	try {
-		const started = startOne(h, startInput);
-		await waitFor(async () => (await h.inbox.readAll())[started.jobId] !== undefined, "failed inbox record");
-		assert.equal(h.adapter.handles.length, 2, "no third attempt");
-		const result = await h.supervisor.result(started.jobId);
-		assert.equal(result.outcome, "failed");
-		assert.match(result.message, /extfixture\/ext-model/);
-		assert.match(result.message, /prim\/main/);
-		assert.equal(Object.keys(await h.inbox.readAll()).length, 1, "exactly one terminal record");
-	} finally {
-		await h.supervisor.shutdown().catch(() => undefined);
-		await rm(h.dir, { recursive: true, force: true });
-	}
+		const { jobId } = startOne(h, startInput);
+		await waitFor(() => Boolean(timer));
+		assert.equal(timer?.delay, 600_000);
+		h.setMono(600_999);
+		timer?.callback();
+		assert.equal(reminders.length, 0);
+		assert.equal(timer?.delay, 1);
+		h.setMono(601_000);
+		timer?.callback();
+		assert.equal(reminders[0], `“Job” has been running for 10m. Worker session: ${join(h.dir, "worker.jsonl")}. If you need to check progress, skim the recent activity.`);
+		assert.equal(timer?.delay, 600_000);
+		h.setMono(1_201_000);
+		timer?.callback();
+		assert.match(reminders[1] ?? "", /running for 20m/);
+		await h.supervisor.cancel(jobId);
+		assert.equal(timer, undefined);
+	} finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
 });
 
-test("ordinary startup failure and same-model unavailable do not trigger fallback", async () => {
-	const ordinary = await makeHarness({
-		settings: { scout: { model: "extfixture/ext-model" } },
-	});
-	try {
-		const started = startOne(ordinary, startInput);
-		await waitFor(() => ordinary.adapter.handles.length === 1, "launch");
-		ordinary.adapter.handles[0]!.fail("boom");
-		await waitFor(async () => (await ordinary.inbox.readAll())[started.jobId] !== undefined, "failed record");
-		assert.equal(ordinary.adapter.handles.length, 1, "no fallback on ordinary failure");
-		assert.equal((await ordinary.supervisor.result(started.jobId)).outcome, "failed");
-	} finally {
-		await ordinary.supervisor.shutdown().catch(() => undefined);
-		await rm(ordinary.dir, { recursive: true, force: true });
-	}
+test("selection failure is saved without retry", async () => {
+ const h = await makeHarness();
+ try {
+  h.adapter.unavailableModels.add("main");
+  const { jobId } = startOne(h, startInput);
+  await waitFor(() => h.notices.length === 1);
+  assert.equal((await h.supervisor.result(jobId)).outcome, "failed");
+  assert.equal(h.adapter.handles.length, 1);
+ } finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
+});
 
-	const same = await makeHarness({
-		settings: { scout: { model: "prim/main", thinking: "low" } },
-	});
-	same.adapter.unavailableModels.add("main");
+test("completions during Escape settlement send once and navigation clears recovery state", async () => {
+	const h = await makeHarness();
 	try {
-		const started = startOne(same, startInput);
-		await waitFor(async () => (await same.inbox.readAll())[started.jobId] !== undefined, "failed record");
-		assert.equal(same.adapter.handles.length, 1, "no retry of the same unavailable model");
-		const result = await same.supervisor.result(started.jobId);
-		assert.equal(result.outcome, "failed");
-		assert.match(result.message, /no fallback was attempted/);
-	} finally {
-		await same.supervisor.shutdown().catch(() => undefined);
-		await rm(same.dir, { recursive: true, force: true });
-	}
+		const started = startOne(h, startInput);
+		await waitFor(() => h.adapter.handles.length === 1);
+		const interrupt = new AbortController();
+		h.supervisor.observeEscape(interrupt.signal);
+		interrupt.abort();
+		h.adapter.handles[0]!.complete("answer");
+		await waitFor(async () => (await h.supervisor.status()).unread.length === 1);
+		assert.equal(h.notices.length, 0);
+		h.supervisor.settled(true);
+		assert.deepEqual(h.notices.map(({ jobId }) => jobId), [started.jobId]);
+		const outgoing = new AbortController();
+		h.supervisor.observeEscape(outgoing.signal);
+		outgoing.abort();
+		await h.supervisor.shutdown();
+		h.supervisor.settled(true);
+		assert.equal(h.notices.length, 1);
+	} finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
+});
+
+test("finish releases capacity, queue recovery resends only undelivered notices", async () => {
+ const h = await makeHarness();
+ try {
+  const { jobId } = startOne(h, startInput);
+  await waitFor(() => h.adapter.handles.length === 1);
+  h.setMono(35_000);
+  h.adapter.handles[0]!.complete("answer");
+  await waitFor(() => h.notices.length === 1);
+  assert.equal((await h.supervisor.status()).capacity.occupied, 0);
+  assert.deepEqual(h.widgetUpdates.at(-1), ["[quick] ○ Job · finished · 34s total"]);
+  h.supervisor.settled(true);
+  assert.equal(h.notices.length, 1);
+  const consumed = new AbortController();
+  h.supervisor.observeEscape(consumed.signal);
+  await Promise.resolve();
+  consumed.abort();
+  h.supervisor.settled(true);
+  assert.equal(h.notices.length, 1, "generic abort after consumed Escape is not evidence of a cleared queue");
+  const escape = new AbortController();
+  h.supervisor.observeEscape(escape.signal);
+  escape.abort();
+  h.supervisor.settled(true);
+  assert.equal(h.notices.length, 2);
+  h.supervisor.acknowledge(jobId);
+  assert.equal(h.widgetUpdates.at(-1), undefined);
+  const afterDelivery = new AbortController();
+  h.supervisor.observeEscape(afterDelivery.signal);
+  afterDelivery.abort();
+  h.supervisor.settled(true);
+  assert.equal(h.notices.length, 2);
+ } finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
 });

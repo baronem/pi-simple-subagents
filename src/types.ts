@@ -1,5 +1,5 @@
-export const WORKER_TYPES = ["scout", "research", "edit", "full"] as const;
-export type WorkerType = (typeof WORKER_TYPES)[number];
+export const MAX_ACTIVE_WORKERS = 5;
+export const BASELINE_TOOLS = ["read","grep","find","ls","edit","write"] as const;
 
 export const CONTEXT_MODES = ["fresh", "inherit"] as const;
 export type ContextMode = (typeof CONTEXT_MODES)[number];
@@ -62,7 +62,7 @@ export interface ActivityInfo {
 export interface ActiveJobInfo {
 	jobId: string;
 	name: string;
-	type: WorkerType;
+	model: string;
 	state: "running" | "cancelling";
 	startedAt: string;
 	elapsedSeconds: number;
@@ -77,13 +77,9 @@ export interface InboxMessageRecord {
 	message: string;
 }
 
-export type FileRule = { readonly allowlist: readonly string[] } | { readonly denylist: readonly string[] };
-export interface FilePolicy {
-	readonly readScope?: FileRule;
-	readonly writeScope?: FileRule;
-}
-
-export type StartJobInput = { name: string; task: string; type: WorkerType; context: ContextMode; filePolicy?: FilePolicy };
+export interface FilePolicy { readonly read?: readonly string[]; readonly write?: readonly string[] }
+export type Access = "inherit" | (FilePolicy & { readonly enable?: readonly string[] });
+export type StartJobInput = { name: string; task: string; context: ContextMode; model: string; access: Access };
 
 export type ParsedToolInput =
 	| { action: "start"; jobs: StartJobInput[] }

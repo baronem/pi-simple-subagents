@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { MAX_ACTIVE_WORKERS, presetNeedsWebTools } from "./presets.ts";
+import { omitUnavailableEntries, resolveLoadout, type ToolSource } from "./worker-loadout.ts";
 import type { InboxStore } from "./inbox.ts";
 import type { CreatedFork, ForkRequest } from "./forks.ts";
-import { loadSubagentSettings, selectWorkerModel, type SubagentSettings } from "./settings.ts";
+import type { Catalog } from "./settings.ts";
 import {
+	MAX_ACTIVE_WORKERS,
 	ToolError,
 	type ActiveJobInfo,
 	type ActivityInfo,
@@ -13,9 +14,7 @@ import {
 	type Outcome,
 	type StartJobInput,
 	type SelectedModel,
-	type WorkerType,
 } from "./types.ts";
-import { WEB_TOOLS_MISSING_MESSAGE } from "./web-tools.ts";
 import { CANCELLED_MESSAGE, type WorkerActivityUpdate, type WorkerAdapter, type WorkerHandle, type WorkerOutcome } from "./worker.ts";
 
 export interface DispatchSnapshot {
@@ -23,27 +22,23 @@ export interface DispatchSnapshot {
 	agentDir: string;
 	sessionDir: string;
 	parentSessionFile: string | undefined;
-	primaryModel: SelectedModel | undefined;
+	inheritedTools: readonly ToolSource[];
 	branch: readonly SessionEntry[];
 	toolCallId: string;
 	projectTrusted: boolean;
-	modelExists: (provider: string, id: string) => boolean;
-	defaultThinkingFor: (provider: string, id: string) => ThinkingLevelFor;
 }
 
-export type ThinkingLevelFor = SelectedModel["thinking"];
+export interface CompletionNotice { jobId: string; name: string; outcome: Outcome; runtime: string }
 
 export interface SupervisorDeps {
 	inbox: InboxStore;
 	adapter: WorkerAdapter;
 	createFork: (request: ForkRequest) => CreatedFork;
-	resolveWebToolsEntry: (context: {
-		cwd: string;
-		agentDir: string;
-		projectTrusted: boolean;
-	}) => Promise<string | undefined>;
-	loadSettings?: (agentDir: string) => Promise<{ settings: SubagentSettings; error?: string }>;
-	sendNotice: (notice: { jobId: string; name: string; outcome: Outcome }) => void;
+	catalog: Catalog;
+	resolveLoadout?: typeof resolveLoadout;
+	sendNotice: (notice: CompletionNotice) => void;
+	sendReminder?: (message: string) => void;
+	armReminder?: (callback: () => void, delayMs: number) => () => void;
 	onStatusChange: (rows: string[] | undefined) => void;
 	notifyWarning?: (message: string) => void;
 	/** Test seam: fired synchronously when navigation invalidates generation. */
@@ -72,7 +67,11 @@ interface JobActivity {
 interface Job {
 	jobId: string;
 	name: string;
-	type: WorkerType;
+	model: string;
+	inherited: boolean;
+	finishedRuntime?: string;
+	stopReminder?: () => void;
+	crashRuntime?: string;
 	context: ContextMode;
 	state: "running" | "cancelling";
 	startedAt: string;
@@ -87,6 +86,7 @@ interface Job {
 	silentCancel: boolean;
 	finished: boolean;
 	crashPublication?: Promise<void>;
+	cleanupIndeterminate?: boolean;
 	terminalPromise: Promise<void>;
 	resolveTerminal: () => void;
 }
@@ -102,11 +102,12 @@ const TOOL_REVEAL_DELAY_MS = 250;
 function formatElapsed(ms: number): string {
 	const seconds = Math.max(0, Math.floor(ms / 1000));
 	const minutes = Math.floor(seconds / 60);
-	return minutes > 0 ? `${minutes}m${seconds % 60}s` : `${seconds}s`;
+	if (!minutes) return `${seconds}s`;
+	return `${minutes}m${seconds % 60 ? `${seconds % 60}s` : ""}`;
 }
 
 export function formatStatusWidget(
-	jobs: ReadonlyArray<Pick<Job, "name" | "type" | "activity" | "startedMono">>,
+	jobs: ReadonlyArray<Pick<Job, "name" | "model" | "inherited" | "finishedRuntime" | "activity" | "startedMono">>,
 	nowMono: number,
 ): string[] | undefined {
 	if (jobs.length === 0) return undefined;
@@ -115,7 +116,8 @@ export function formatStatusWidget(
 		const name = chars.length <= 40 ? job.name : `${chars.slice(0, 35).join("")}…`;
 		const { phase, tool, startedMono } = job.activity;
 		const activity = phase === "responding" ? "thinking" : phase === "tool" ? tool || phase : phase;
-		return `[${job.type}] ${name} · ${activity} · ${formatElapsed(nowMono - startedMono)} / ${formatElapsed(nowMono - job.startedMono)}`;
+		const label = `[${job.model}] ${job.inherited ? "●" : "○"} ${name} · `;
+		return label + (job.finishedRuntime ? `finished · ${job.finishedRuntime} total` : `${activity} · ${formatElapsed(nowMono - startedMono)} / ${formatElapsed(nowMono - job.startedMono)}`);
 	});
 }
 
@@ -127,10 +129,46 @@ export function formatStatusWidget(
 export type StartResult = { jobs: Array<{ jobId: string; name: string; state: "running" }> };
 
 export class Supervisor {
-	private readonly deps: Required<
-		Pick<SupervisorDeps, "loadSettings" | "nowWall" | "nowMono" | "makeJobId" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">
-	> &
-		Omit<SupervisorDeps, "loadSettings" | "nowWall" | "nowMono" | "makeJobId" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">;
+	private readonly deps: SupervisorDeps & Required<Pick<SupervisorDeps, "resolveLoadout" | "nowWall" | "nowMono" | "makeJobId" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">>;
+	private readonly finishedRows = new Map<string, Job>();
+	private readonly saving = new Map<string, Job>();
+	private readonly pending = new Map<string, CompletionNotice>();
+	private escapeBatch?: Set<string>;
+
+	acknowledge(jobId: string): void {
+		if (this.pending.delete(jobId)) {
+			this.finishedRows.delete(jobId);
+			this.refreshWidget();
+		}
+	}
+
+	observeEscape(signal: AbortSignal): void {
+		if (this.escapeBatch || signal.aborted) return;
+		const batch = this.escapeBatch = new Set(this.pending.keys());
+		queueMicrotask(() => {
+			// The stock editor clears the queue and aborts synchronously in
+			// response to Escape. A consumed key or closed picker does neither.
+			if (this.escapeBatch === batch && !signal.aborted) this.settled(false);
+		});
+	}
+
+	settled(aborted: boolean): void {
+		const batch = this.escapeBatch;
+		this.escapeBatch = undefined;
+		if (!batch) return;
+		for (const id of batch) {
+			const notice = this.pending.get(id);
+			if (notice && (aborted || this.held.delete(id))) this.deliver(notice);
+		}
+		this.held.clear();
+	}
+
+	private readonly held = new Set<string>();
+
+	private deliver(notice: CompletionNotice): void {
+		try { this.deps.sendNotice(notice); } catch { /* inbox remains durable */ }
+	}
+
 	private readonly active = new Map<string, Job>();
 	// Known outcomes, including a crashed worker whose slot is still occupied.
 	private readonly terminalJobs = new Map<string, { name: string; outcome: Outcome }>();
@@ -141,7 +179,7 @@ export class Supervisor {
 	constructor(deps: SupervisorDeps) {
 		this.deps = {
 			...deps,
-			loadSettings: deps.loadSettings ?? loadSubagentSettings,
+			resolveLoadout: deps.resolveLoadout ?? resolveLoadout,
 			nowWall: deps.nowWall ?? (() => new Date()),
 			nowMono: deps.nowMono ?? (() => performance.now()),
 			makeJobId: deps.makeJobId ?? (() => randomBytes(6).toString("hex")),
@@ -153,7 +191,7 @@ export class Supervisor {
 	private newJobId(preparedIds: ReadonlySet<string>): string {
 		for (let attempt = 0; attempt < 100; attempt++) {
 			const jobId = this.deps.makeJobId();
-			if (!this.active.has(jobId) && !this.terminalJobs.has(jobId) && !preparedIds.has(jobId)) return jobId;
+			if (!this.active.has(jobId) && !this.terminalJobs.has(jobId) && !this.saving.has(jobId) && !preparedIds.has(jobId)) return jobId;
 		}
 		throw new ToolError("invalid_input", "Could not allocate a unique job ID.");
 	}
@@ -173,14 +211,21 @@ export class Supervisor {
 		}
 		const preparedIds = new Set<string>();
 		const prepared = entries.map((entry) => {
+			const model = this.deps.catalog.models.get(entry.model);
+			if (!model) throw new ToolError("invalid_input", `Unknown model alias: ${entry.model}.`);
+			const capabilities = entry.access === "inherit" ? [] : (entry.access.enable ?? []).map((name) => {
+				const capability = this.deps.catalog.capabilities.get(name);
+				if (!capability) throw new ToolError("invalid_input", `Unknown capability: ${name}.`);
+				return capability;
+			});
 			const jobId = this.newJobId(preparedIds);
 			preparedIds.add(jobId);
-			return { entry, job: this.prepareJob(entry, jobId) };
+			return { entry, model, capabilities, job: this.prepareJob(entry, jobId) };
 		});
 		const jobs = prepared.map(({ job: { jobId, name } }) => ({ jobId, name, state: "running" as const }));
 		for (const { job } of prepared) this.active.set(job.jobId, job);
 		this.refreshWidget();
-		for (const { job, entry } of prepared) void this.launch(job, entry, snapshot);
+		for (const { job, entry, model, capabilities } of prepared) void this.launch(job, entry, snapshot, model, capabilities);
 		return { jobs };
 	}
 
@@ -193,7 +238,8 @@ export class Supervisor {
 		return {
 			jobId,
 			name: input.name,
-			type: input.type,
+			model: input.model,
+			inherited: input.access === "inherit",
 			context: input.context,
 			state: "running",
 			startedAt: this.deps.nowWall().toISOString(),
@@ -217,6 +263,8 @@ export class Supervisor {
 		job: Job,
 		input: StartJobInput,
 		snapshot: DispatchSnapshot,
+		model: SelectedModel,
+		capabilities: Parameters<typeof resolveLoadout>[1],
 	): Promise<void> {
 		try {
 			if (job.cancelRequested) {
@@ -226,28 +274,7 @@ export class Supervisor {
 			if (!snapshot.parentSessionFile) {
 				throw new Error("The primary session file is unavailable, so a worker fork cannot be created.");
 			}
-			const loaded = await this.deps.loadSettings(snapshot.agentDir);
-			if (loaded.error) this.deps.notifyWarning?.(loaded.error);
-			if (job.cancelRequested) {
-				await this.finish(job, { kind: "cancelled", message: CANCELLED_MESSAGE });
-				return;
-			}
-			const model = selectWorkerModel({
-				configured: loaded.settings[input.type],
-				primary: snapshot.primaryModel,
-				modelExists: snapshot.modelExists,
-				defaultThinkingFor: snapshot.defaultThinkingFor,
-			});
-
-			let webToolsEntry: string | undefined;
-			if (presetNeedsWebTools(input.type)) {
-				webToolsEntry = await this.deps.resolveWebToolsEntry({
-					cwd: snapshot.cwd,
-					agentDir: snapshot.agentDir,
-					projectTrusted: snapshot.projectTrusted,
-				});
-				if (!webToolsEntry) throw new Error(WEB_TOOLS_MISSING_MESSAGE);
-			}
+			let loadout = await this.deps.resolveLoadout(input.access, capabilities, snapshot, snapshot.inheritedTools);
 			if (job.cancelRequested) {
 				await this.finish(job, { kind: "cancelled", message: CANCELLED_MESSAGE });
 				return;
@@ -267,76 +294,40 @@ export class Supervisor {
 				return;
 			}
 
-			// `handle.done` resolves only after confirmed cleanup, so reaching
-			// finish() is proof the worker stopped and the slot may be freed.
-			// One fallback: a *configured* model the worker cannot load because
-			// its provider/model is unavailable there (e.g. registered by an
-			// extension only loaded in the primary) retries once with the
-			// captured primary model+thinking, reusing job, slot, and fork.
-			// The task is never sent before model verification in the adapter,
-			// so the failed attempt sent nothing. No retry on cancellation,
-			// ordinary failures, or for the same unavailable model.
-			const configuredRef =
-				model.source === "configured" ? { provider: model.provider, id: model.id } : undefined;
-			let currentModel: SelectedModel = model;
-			let firstFailureMessage: string | undefined;
-			for (let attempt = 0; attempt < 2; attempt++) {
-				const handle = this.deps.adapter.launch(
-					{
-						type: input.type,
-						cwd: snapshot.cwd,
-						agentDir: snapshot.agentDir,
-						sessionDir: snapshot.sessionDir,
-						sessionFile: fork.sessionFile,
-						webToolsEntry,
-						projectTrusted: snapshot.projectTrusted,
-						offline: process.env.PI_OFFLINE === "1",
-						thinking: currentModel.thinking,
-						provider: currentModel.provider,
-						modelId: currentModel.id,
-						task: input.task,
-						...(input.filePolicy && { filePolicy: input.filePolicy }),
+			for (;;) {
+				const handle = this.deps.adapter.launch({
+					cwd: snapshot.cwd, agentDir: snapshot.agentDir, sessionDir: snapshot.sessionDir, sessionFile: fork.sessionFile,
+					projectTrusted: snapshot.projectTrusted, loadout, thinking: model.thinking, provider: model.provider,
+					modelId: model.id, task: input.task,
+				}, {
+					onActivity: (update) => this.setActivity(job, update),
+					onUnexpectedExit: (outcome) => this.publishCrash(job, outcome),
+					onCleanupIndeterminate: (message) => {
+						job.cleanupIndeterminate = true;
+						job.state = "cancelling";
+						job.stopReminder?.();
+						this.setActivity(job, { phase: "stopping" });
+						this.deps.notifyWarning?.(message);
+						job.crashPublication ??= this.publishResult(job, { kind: "failed", message }, false);
+						void job.crashPublication.finally(job.resolveTerminal);
+						this.refreshWidget();
 					},
-					{
-						onActivity: (update) => this.setActivity(job, update),
-						onUnexpectedExit: (outcome) => this.publishCrash(job, outcome),
-					},
-				);
+				});
 				job.handle = handle;
-				if (job.cancelRequested) {
-					void handle.cancel().catch(() => undefined);
+				if (!job.stopReminder) this.scheduleReminder(job, fork.sessionFile, 1);
+				if (job.cancelRequested) void handle.cancel().catch(() => undefined);
+				const outcome = await handle.done;
+				const reduced = !job.cancelRequested && outcome.kind === "failed" && outcome.unavailableEntries
+					? omitUnavailableEntries(loadout, outcome.unavailableEntries) : undefined;
+				if (!reduced) {
+					await this.finish(job, job.cancelRequested && outcome.kind === "failed" && outcome.unavailableEntries
+						? { kind: "cancelled", message: CANCELLED_MESSAGE } : outcome);
+					return;
 				}
-				let outcome = await handle.done;
-				const primary = snapshot.primaryModel;
-				const primaryDiffers =
-					configuredRef &&
-					primary &&
-					(primary.provider !== configuredRef.provider || primary.id !== configuredRef.id);
-				if (
-					attempt === 0 &&
-					configuredRef &&
-					primaryDiffers &&
-					outcome.kind === "failed" &&
-					outcome.startupFailure === "model_unavailable" &&
-					!job.cancelRequested &&
-					primary
-				) {
-					firstFailureMessage = outcome.message;
-					currentModel = { ...primary };
-					this.setActivity(job, { phase: "starting" }, true);
-					continue;
-				}
-				if (outcome.kind === "failed" && outcome.startupFailure === "model_unavailable" && configuredRef) {
-					const configuredText = `${configuredRef.provider}/${configuredRef.id}`;
-					outcome = {
-						kind: "failed",
-						message: firstFailureMessage
-							? `Worker failed to start with configured model ${configuredText} (unavailable in the worker: ${firstFailureMessage}) and with the primary model ${currentModel.provider}/${currentModel.id} (also unavailable: ${outcome.message}). If the configured model comes from an extension-loaded provider, workers cannot load it; use a built-in/configured provider model instead.`
-							: `Worker failed to start with configured model ${configuredText} (unavailable in the worker: ${outcome.message}). The primary model is the same model, so no fallback was attempted; if it comes from an extension-loaded provider, workers cannot load it.`,
-					};
-				}
-				await this.finish(job, outcome);
-				break;
+				// The previous process stopped before verifying model state or receiving a task.
+				// Each retry drops at least one optional entry, keeping the model, fork and slot.
+				loadout = reduced;
+				this.setActivity(job, { phase: "starting" }, true);
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -349,9 +340,31 @@ export class Supervisor {
 		}
 	}
 
+	private scheduleReminder(job: Job, sessionFile: string, interval: number): void {
+		const period = this.deps.catalog.longRunningReminderMinutes * 60_000;
+		if (!period || job.cancelRequested || job.finished || job.crashPublication) return;
+		const remaining = job.startedMono + interval * period - this.deps.nowMono();
+		const arm = this.deps.armReminder ?? ((callback, delay) => {
+			const timer = setTimeout(callback, delay);
+			timer.unref?.();
+			return () => clearTimeout(timer);
+		});
+		job.stopReminder = arm(() => {
+			job.stopReminder = undefined;
+			if (job.cancelRequested || job.finished || job.crashPublication || job.generation !== this.generation) return;
+			const elapsed = this.deps.nowMono() - job.startedMono;
+			if (elapsed >= interval * period) {
+				try { this.deps.sendReminder?.(`“${job.name}” has been running for ${formatElapsed(elapsed)}. Worker session: ${sessionFile}. If you need to check progress, skim the recent activity.`); } catch { /* reminder is best effort */ }
+			}
+			this.scheduleReminder(job, sessionFile, Math.max(interval, Math.floor(elapsed / period) + 1));
+		}, Math.max(1, Math.min(remaining, 2_147_483_647)));
+	}
+
 	private publishCrash(job: Job, outcome: { kind: "failed"; message: string }): void {
 		if (job.finished || job.cancelRequested || job.crashPublication) return;
 		job.state = "cancelling";
+		job.stopReminder?.();
+		job.crashRuntime = formatElapsed(this.deps.nowMono() - job.startedMono);
 		job.crashPublication = this.publishResult(job, outcome, false);
 		this.setActivity(job, { phase: "stopping" });
 	}
@@ -359,27 +372,39 @@ export class Supervisor {
 	private async finish(job: Job, outcome: WorkerOutcome): Promise<void> {
 		if (job.finished) return;
 		job.finished = true;
+		job.stopReminder?.();
 		this.cancelToolReveal(job);
 		if (job.crashPublication) {
 			// `done` now confirms cleanup. Do not write or announce a second result.
-			try {
-				await job.crashPublication;
-			} finally {
-				this.releaseSlot(job);
-			}
+			job.finishedRuntime = job.crashRuntime;
+			if (this.isVisible(job) && (this.saving.has(job.jobId) || this.pending.has(job.jobId))) this.finishedRows.set(job.jobId, job);
+			this.releaseSlot(job);
+			try { await job.crashPublication; }
+			finally { job.resolveTerminal(); }
 		} else {
-			await this.publishResult(job, outcome, true);
+			try { await this.publishResult(job, outcome, true); }
+			finally { job.resolveTerminal(); }
 		}
 	}
 
 	private releaseSlot(job: Job): void {
 		this.active.delete(job.jobId);
 		this.refreshWidget();
-		job.resolveTerminal();
+	}
+
+	private isVisible(job: Job): boolean {
+		return !job.silentCancel && job.generation === this.generation && !this.disposed;
 	}
 
 	/** Persist to the owner inbox before sending any notice. */
 	private async publishResult(job: Job, outcome: WorkerOutcome, cleanupConfirmed: boolean): Promise<void> {
+		const runtime = job.crashRuntime ?? formatElapsed(this.deps.nowMono() - job.startedMono);
+		this.saving.set(job.jobId, job);
+		if (cleanupConfirmed) {
+			job.finishedRuntime = runtime;
+			if (this.isVisible(job)) this.finishedRows.set(job.jobId, job);
+			this.releaseSlot(job);
+		}
 		const resultOutcome: Outcome = outcome.kind;
 		const message = outcome.kind === "completed" ? outcome.text : outcome.message;
 		let persisted = true;
@@ -397,8 +422,10 @@ export class Supervisor {
 			persistError = error;
 		}
 		this.terminalJobs.set(job.jobId, { name: job.name, outcome: resultOutcome });
-		if (cleanupConfirmed) this.releaseSlot(job);
+		this.saving.delete(job.jobId);
 		if (!persisted) {
+			this.finishedRows.delete(job.jobId);
+			this.refreshWidget();
 			try {
 				this.deps.notifyWarning?.(
 					`Subagent "${job.name}" (${job.jobId}) finished as ${resultOutcome}, but its result could not be saved to the inbox: ${
@@ -410,12 +437,13 @@ export class Supervisor {
 			}
 			return;
 		}
-		if (!job.silentCancel && job.generation === this.generation && !this.disposed) {
-			try {
-				this.deps.sendNotice({ jobId: job.jobId, name: job.name, outcome: resultOutcome });
-			} catch {
-				/* inbox persistence is independent of notice delivery */
-			}
+		if (this.isVisible(job)) {
+			const notice = { jobId: job.jobId, name: job.name, outcome: resultOutcome, runtime };
+			this.pending.set(job.jobId, notice);
+			if (this.escapeBatch) {
+				this.escapeBatch.add(job.jobId);
+				this.held.add(job.jobId);
+			} else this.deliver(notice);
 		}
 	}
 
@@ -490,7 +518,7 @@ export class Supervisor {
 			active: [...this.active.values()].map((job) => ({
 				jobId: job.jobId,
 				name: job.name,
-				type: job.type,
+				model: job.model,
 				state: job.state,
 				startedAt: job.startedAt,
 				elapsedSeconds: Math.max(0, Math.floor((nowMono - job.startedMono) / 1000)),
@@ -508,10 +536,10 @@ export class Supervisor {
 		message: string;
 	}> {
 		const job = this.active.get(jobId);
-		if (job && !this.terminalJobs.has(jobId)) {
+		if (this.saving.has(jobId) || (job && !this.terminalJobs.has(jobId))) {
 			throw new ToolError(
 				"result_not_ready",
-				`Subagent "${job.name}" (${jobId}) has not finished yet (state: ${job.state}). If there’s nothing else useful to do, end your turn. Collect the result after the completion notice.`,
+				`Subagent ${jobId} does not have a saved result yet. Collect it after the completion notice.`,
 			);
 		}
 		const record = await this.deps.inbox.markRead(jobId);
@@ -541,6 +569,7 @@ export class Supervisor {
 			}
 			job.state = "cancelling";
 			job.cancelRequested = true;
+			job.stopReminder?.();
 			this.setActivity(job, { phase: "stopping" }, true);
 			this.refreshWidget();
 			if (job.handle) {
@@ -570,14 +599,20 @@ export class Supervisor {
 	private async cancelAllSilent(): Promise<void> {
 		// Invalidate the outgoing owner's notices before cancelling anything.
 		this.generation++;
+		this.finishedRows.clear();
+		this.pending.clear();
+		this.held.clear();
+		this.escapeBatch = undefined;
+		this.refreshWidget();
 		try {
 			this.deps.onGenerationInvalidated?.();
 		} catch {
 			/* observer must not break teardown */
 		}
-		const jobs = [...this.active.values()];
+		const jobs = [...new Set([...this.active.values(), ...this.saving.values()])];
 		for (const job of jobs) {
 			job.silentCancel = true;
+			job.stopReminder?.();
 			job.cancelRequested = true;
 			job.state = "cancelling";
 			this.setActivity(job, { phase: "stopping" }, true);
@@ -586,7 +621,7 @@ export class Supervisor {
 			jobs.map(async (job) => {
 				const settled = (async () => {
 					try {
-						await job.handle?.cancel();
+						if (!job.finished) await job.handle?.cancel();
 					} catch {
 						/* cleanup confirmation is observed via terminalPromise below */
 					}
@@ -599,7 +634,7 @@ export class Supervisor {
 				});
 				const result = await Promise.race([settled.then(() => "done" as const), timedOut]);
 				if (timer) clearTimeout(timer);
-				if (result === "timeout" && !job.finished) {
+				if (result === "timeout" && this.active.has(job.jobId)) {
 					this.deps.notifyWarning?.(
 						`Subagent "${job.name}" (${job.jobId}) could not be confirmed stopped within ${this.deps.cleanupConfirmTimeoutMs}ms; it remains cancelling and its slot stays occupied until cleanup is confirmed.`,
 					);
@@ -633,17 +668,18 @@ export class Supervisor {
 	private refreshWidget(): void {
 		if (this.disposed) return;
 		try {
-			const jobs = [...this.active.values()].map((job) =>
+			const jobs = [...this.active.values(), ...this.finishedRows.values()].filter((job) => job.generation === this.generation).map((job) =>
 				job.widgetActivityOverride ? { ...job, activity: job.widgetActivityOverride } : job,
 			);
 			this.deps.onStatusChange(formatStatusWidget(jobs, this.deps.nowMono()));
 		} catch {
 			/* widget is best effort */
 		}
-		if (this.active.size > 0 && !this.widgetTimer) {
+		const observing = [...this.active.values()].some((job) => !job.cleanupIndeterminate && job.generation === this.generation);
+		if (observing && !this.widgetTimer) {
 			this.widgetTimer = setInterval(() => this.refreshWidget(), this.deps.widgetIntervalMs);
 			this.widgetTimer.unref?.();
-		} else if (this.active.size === 0) {
+		} else if (!observing) {
 			this.stopWidgetTimer();
 		}
 	}

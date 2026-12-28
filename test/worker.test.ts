@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { test } from "node:test";
-import { assistantText, classifyWorkerResult, isModelUnavailableFailure, resolvePiCliPath } from "../src/worker.ts";
+import { assistantText, classifyWorkerResult, resolvePiCliPath } from "../src/worker.ts";
 import { collectDescendants, identityStale, isAlive, isRunning, listDescendants, parsePsOutput, parseProcStat, procIdentity, signalPid, waitForPidsGone } from "../src/process-tree.ts";
 
 test("assistantText joins text blocks only", () => {
@@ -121,13 +121,4 @@ test("identityStale distinguishes pid incarnations", () => {
 		assert.equal(identityStale(process.pid, "1"), true);
 	}
 	assert.equal(identityStale(process.pid, undefined), false);
-});
-
-test("isModelUnavailableFailure matches only unavailable provider/model failures", () => {
-	assert.equal(isModelUnavailableFailure('Unknown provider "nope". Use --list-models'), true);
-	assert.equal(isModelUnavailableFailure("Model not found: fixture/ghost"), true);
-	assert.equal(isModelUnavailableFailure("expected model a/b but Pi selected no model"), false);
-	assert.equal(isModelUnavailableFailure("provider rate limit exceeded"), false);
-	assert.equal(isModelUnavailableFailure("Stream ended without finish_reason"), false);
-	assert.equal(isModelUnavailableFailure(""), false);
 });
