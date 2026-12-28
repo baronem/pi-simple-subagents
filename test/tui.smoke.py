@@ -268,7 +268,7 @@ def main():
         prompt("delegate-primary type=full context=fresh task=bash-gate then=wait")
         check("long worker running", wait_for(sleep_running, "bash-gate sleep running", 30), str(sleep45_pids()))
         elapsed = r"(?:\d+m)?\d+s"
-        worker_row = rf"\[quick\] ● Fixture full · bash · {elapsed} / {elapsed}"
+        worker_row = rf"● \[quick\] Fixture full · bash · {elapsed} / {elapsed}"
 
         def shows_worker_row():
             drain(0.2)

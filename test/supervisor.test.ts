@@ -269,7 +269,7 @@ test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-
 
 		h.setMono(9000);
 		handle.activity("responding");
-		assert.deepEqual(h.widgetUpdates.at(-1), ["[quick] ○ Job · thinking · 0s / 8s"]);
+		assert.deepEqual(h.widgetUpdates.at(-1), ["○ [quick] Job · thinking · 0s / 8s"]);
 		assert.equal((await h.supervisor.status()).active[0]?.activity.phase, "responding");
 		handle.activity("tool", "read");
 		let status = await h.supervisor.status();
@@ -280,7 +280,7 @@ test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-
 		h.setMono(14000);
 		status = await h.supervisor.status();
 		assert.equal(status.active[0]?.activity.elapsedSeconds, 5);
-		await waitFor(() => h.widgetUpdates.at(-1)?.[0] === "[quick] ○ Job · read · 5s / 13s", "widget timer refresh");
+		await waitFor(() => h.widgetUpdates.at(-1)?.[0] === "○ [quick] Job · read · 5s / 13s", "widget timer refresh");
 
 		await expectCode(h.supervisor.result(started.jobId), "result_not_ready");
 
@@ -298,7 +298,7 @@ test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-
 
 		handle.cancelFinish();
 		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 0, "slot freed");
-		assert.deepEqual(h.widgetUpdates.at(-1), ["[quick] ○ Job · finished · 13s total"]);
+		assert.deepEqual(h.widgetUpdates.at(-1), ["○ [quick] Job · finished · 13s total"]);
 		await waitFor(() => h.notices.some((notice) => notice.jobId === started.jobId));
 		h.supervisor.acknowledge(started.jobId);
 		assert.equal(h.widgetUpdates.at(-1), undefined, "acknowledgement clears the widget");
@@ -525,7 +525,7 @@ test("widget hides brief tools, reveals sustained tools, and resets the thinking
 			h.setMono(mono += ms);
 			t.mock.timers.tick(ms);
 		};
-		const row = (activity: string) => assert.deepEqual(h.widgetUpdates.at(-1), [`[quick] ○ Job · ${activity}`]);
+		const row = (activity: string) => assert.deepEqual(h.widgetUpdates.at(-1), [`○ [quick] Job · ${activity}`]);
 
 		advance(1000);
 		handle.activity("responding");
@@ -582,7 +582,7 @@ test("widget formats one row per job in order, with activity and total elapsed",
 				activity: { phase: "tool", tool: "grep", startedAt: "", startedMono: 96000 },
 			},
 			{
-				model: "full", inherited: false,
+				model: "full", inherited: true,
 				name: fortyChars + "b",
 				startedMono: 101000,
 				activity: { phase: "waiting", startedAt: "", startedMono: 104000 },
@@ -591,9 +591,9 @@ test("widget formats one row per job in order, with activity and total elapsed",
 		104900,
 	);
 	assert.deepEqual(rows, [
-		"[edit] ○ Fix crash worker result · thinking · 3s / 1m43s",
-		`[scout] ○ ${fortyChars} · grep · 8s / 14s`,
-		`[full] ○ ${"a".repeat(35)}… · waiting · 0s / 3s`,
+		"○ [edit] Fix crash worker result · thinking · 3s / 1m43s",
+		`○ [scout] ${fortyChars} · grep · 8s / 14s`,
+		`● [full] ${"a".repeat(35)}… · waiting · 0s / 3s`,
 	]);
 	assert.equal(formatStatusWidget([], 104900), undefined);
 });
@@ -726,7 +726,7 @@ test("finish releases capacity, queue recovery resends only undelivered notices"
   h.adapter.handles[0]!.complete("answer");
   await waitFor(() => h.notices.length === 1);
   assert.equal((await h.supervisor.status()).capacity.occupied, 0);
-  assert.deepEqual(h.widgetUpdates.at(-1), ["[quick] ○ Job · finished · 34s total"]);
+  assert.deepEqual(h.widgetUpdates.at(-1), ["○ [quick] Job · finished · 34s total"]);
   h.supervisor.settled(true);
   assert.equal(h.notices.length, 1);
   const consumed = new AbortController();

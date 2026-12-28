@@ -78,7 +78,7 @@ At most five workers can occupy slots, including those cancelling. Admission is 
 
 Wait for the completion notice before calling `result`. Do not poll for completion or read the inbox directly. Notices contain the outcome and runtime, not the answer. They use Pi's normal follow-up queue and can wake an idle orchestrator. Escape interrupts the current orchestrator run, not its workers. A completion notice dropped by Escape can be sent again; a delivered notice is not replayed. The inbox persists independently of notices and reloads.
 
-The widget shows the model alias, `○` for explicit access or `●` for inherited access, current activity, and elapsed times. A finished row holds its final runtime until the notice appears and does not consume a slot. Workers still running get recurring reminders with elapsed time and the saved session path. Set `longRunningReminderMinutes` to `0` to disable reminders; they are not timeouts.
+The widget starts with `○` for explicit access or `●` for inherited access, followed by the model alias, job name, current activity, and elapsed times. A finished row holds its final runtime until the notice appears and does not consume a slot. Workers still running get recurring reminders with elapsed time and the saved session path. Set `longRunningReminderMinutes` to `0` to disable reminders; they are not timeouts.
 
 Worker transcripts are named `SUBAGENT: <name>` and can be reopened with `/resume`; reopening never reruns a task. Use `result` rather than reopening the transcript to collect the answer. Committing a branch or session change cancels outgoing workers without sending their notices into the new context. Dismissing a picker does not. Reloading or quitting also cancels outgoing workers.
 

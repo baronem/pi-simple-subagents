@@ -116,7 +116,7 @@ export function formatStatusWidget(
 		const name = chars.length <= 40 ? job.name : `${chars.slice(0, 35).join("")}…`;
 		const { phase, tool, startedMono } = job.activity;
 		const activity = phase === "responding" ? "thinking" : phase === "tool" ? tool || phase : phase;
-		const label = `[${job.model}] ${job.inherited ? "●" : "○"} ${name} · `;
+		const label = `${job.inherited ? "●" : "○"} [${job.model}] ${name} · `;
 		return label + (job.finishedRuntime ? `finished · ${job.finishedRuntime} total` : `${activity} · ${formatElapsed(nowMono - startedMono)} / ${formatElapsed(nowMono - job.startedMono)}`);
 	});
 }
