@@ -95,10 +95,10 @@ async function makeHarness(options: {
 	settingsGate?: Promise<void>; autoCancel?: boolean; cleanupConfirmTimeoutMs?: number;
 	makeJobId?: () => string; failFork?: string; reminderMinutes?: number;
 	armReminder?: import("../src/supervisor.ts").SupervisorDeps["armReminder"];
-	sendReminder?: (message: string) => void;
+	sendReminder?: (message: string) => void; inboxGate?: boolean;
 } = {}): Promise<Harness> {
 	const dir = await mkdtemp(join(tmpdir(), "pss-sup-"));
-	const inbox = new InboxStore(join(dir, "inbox", "main.json"));
+	const inbox = new InboxStore(join(dir, "inbox", "main.json"), { gateDir: options.inboxGate ? join(dir, "gate") : undefined });
 	const adapter = new FakeAdapter();
 	adapter.autoCancel = options.autoCancel ?? true;
 	let mono = 1000;
@@ -437,6 +437,54 @@ test("committed /tree navigation cancels silently: record saved, no notice (fini
 		const result = await h.supervisor.result(started.jobId);
 		assert.equal(result.message, "beat the switch");
 	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("gated inbox publication during session switch persists once and sends no stale notice", async () => {
+	const h = await makeHarness({ autoCancel: false, inboxGate: true });
+	const gateDir = join(h.dir, "gate");
+	let gateJobId: string | undefined;
+	try {
+		const started = startOne(h, startInput);
+		gateJobId = started.jobId;
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		h.adapter.handles[0]!.complete("published during switch");
+		const written = join(gateDir, `written-${started.jobId}`);
+		await waitFor(() => {
+			try {
+				readFileSync(written);
+				return true;
+			} catch {
+				return false;
+			}
+		}, "gated inbox write signal");
+
+		// The record is durable, but the finishing worker has not returned from put().
+		const durable = await h.inbox.readAll();
+		assert.equal(durable[started.jobId]?.outcome, "completed");
+		assert.equal(durable[started.jobId]?.read, false);
+		assert.equal(h.notices.length, 0);
+
+		const switching = h.supervisor.handleSessionTree();
+		await h.flush();
+		await writeFile(join(gateDir, `release-${started.jobId}`), "1");
+		gateJobId = undefined;
+		await switching;
+
+		const saved = await h.inbox.readAll();
+		assert.deepEqual(Object.keys(saved), [started.jobId]);
+		assert.equal(saved[started.jobId]?.outcome, "completed");
+		assert.equal(saved[started.jobId]?.read, false);
+		assert.equal(h.notices.length, 0, "replacement branch must not receive the outgoing notice");
+		assert.equal((await h.supervisor.status()).capacity.occupied, 0);
+		assert.deepEqual(h.widgetUpdates.at(-1), undefined);
+		const result = await h.supervisor.result(started.jobId);
+		assert.equal(result.message, "published during switch");
+		assert.equal(h.notices.length, 0);
+	} finally {
+		if (gateJobId) await writeFile(join(gateDir, `release-${gateJobId}`), "1").catch(() => undefined);
 		await h.supervisor.shutdown().catch(() => undefined);
 		await rm(h.dir, { recursive: true, force: true });
 	}

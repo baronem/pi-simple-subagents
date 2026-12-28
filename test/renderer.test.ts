@@ -98,5 +98,7 @@ test("subagent result expansion preserves complete answers and errors as plain t
 	assert.equal(result(answer, true), `${JSON.stringify(metadata, null, 2)}\n\nmessage:\n${message}`);
 	const error = { code: "invalid_input", message: "First error line\nFinal error line" };
 	assert.equal(result(JSON.stringify(error), true, true), '{\n  "code": "invalid_input"\n}\n\nmessage:\nFirst error line\nFinal error line');
+	assert.equal(result(JSON.stringify(error), false, true), "invalid_input: First error line\nFinal error line");
 	assert.equal(result("Raw Pi error\nMore detail", true, true), "Raw Pi error\nMore detail");
+	assert.equal(result("Raw Pi error", false, true), "Raw Pi error");
 });

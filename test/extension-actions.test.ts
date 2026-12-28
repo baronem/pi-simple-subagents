@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import simpleSubagents from "../index.ts";
+
+type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
+type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+
+function createApi() {
+	const tools = new Map<string, Tool>();
+	const handlers = new Map<string, Handler[]>();
+	const messages: unknown[] = [];
+	const pi = {
+		registerTool(definition: Tool) {
+			tools.set(definition.name, definition);
+		},
+		on(event: string, handler: Handler) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+			return () => {
+				const current = handlers.get(event) ?? [];
+				handlers.set(event, current.filter((entry) => entry !== handler));
+			};
+		},
+		sendMessage(message: unknown) {
+			messages.push(message);
+		},
+		getActiveTools: () => [],
+		getAllTools: () => [],
+	};
+	simpleSubagents(pi as unknown as ExtensionAPI);
+	const emit = async (event: string, payload: unknown, ctx: ExtensionContext) => {
+		for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+	};
+	return { tools, messages, emit };
+}
+
+async function withAgent(fn: (agentDir: string) => Promise<void>): Promise<void> {
+	const agentDir = await mkdtemp(join(tmpdir(), "pss-extension-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	try {
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		await fn(agentDir);
+	} finally {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		await rm(agentDir, { recursive: true, force: true });
+	}
+}
+
+async function writeSettings(agentDir: string, capabilities: Record<string, unknown> = {}): Promise<void> {
+	await mkdir(join(agentDir, "pi-simple-subagents"), { recursive: true });
+	await writeFile(
+		join(agentDir, "pi-simple-subagents", "settings.json"),
+		JSON.stringify({
+			models: { quick: { model: "fixture/model", thinking: "off", description: "Fixture" } },
+			capabilities,
+			longRunningReminderMinutes: 0,
+		}),
+	);
+}
+
+function context(session: { dir?: string; file?: string } = {}): ExtensionToolContext {
+	return {
+		mode: "rpc",
+		hasUI: false,
+		cwd: "/unused",
+		modelRegistry: { find: (provider: string, id: string) => (provider === "fixture" && id === "model" ? { reasoning: false } : undefined) },
+		sessionManager: {
+			getSessionDir: () => session.dir,
+			getSessionFile: () => session.file,
+			getSessionId: () => "extension-actions",
+			getBranch: () => [],
+		},
+		isProjectTrusted: () => false,
+		ui: { notify() {}, setWidget() {} },
+		tools: [],
+		executeTool: async () => {
+			throw new Error("unused");
+		},
+	} as unknown as ExtensionToolContext;
+}
+
+function resultText(content: unknown): string {
+	assert.ok(Array.isArray(content));
+	const block = content.find(
+		(part): part is { type: "text"; text: string } =>
+			typeof part === "object" && part !== null && (part as { type?: unknown }).type === "text",
+	);
+	assert.ok(block);
+	return block.text;
+}
+
+test("ephemeral sessions without both a session directory and file never register subagent", async () => {
+	await withAgent(async (agentDir) => {
+		await writeSettings(agentDir);
+		for (const session of [{ file: "/unused/primary.jsonl" }, { dir: "/unused" }, {}]) {
+			const { tools, emit } = createApi();
+			await emit("session_start", { type: "session_start" }, context(session));
+			assert.equal(tools.size, 0, `unexpected registration for ${JSON.stringify(session)}`);
+		}
+	});
+});
+
+test("tool execution returns structured errors, status payloads, and accepted jobs", async () => {
+	await withAgent(async (agentDir) => {
+		await writeSettings(agentDir, {
+			blocked: { description: "Uninstalled fixture capability", packages: ["git:missing-profile/not-installed"], tools: ["fixture_tool"] },
+		});
+		const { tools, messages, emit } = createApi();
+		const ctx = context({ dir: "/unused", file: "/unused/primary.jsonl" });
+		await emit("session_start", { type: "session_start" }, ctx);
+		const tool = tools.get("subagent");
+		assert.ok(tool);
+		try {
+			const error = await tool.execute("bad-status", { action: "status", jobId: "x" } as never, undefined, undefined, ctx);
+			const errorDetails = { code: "invalid_input", message: 'Field "jobId" is not allowed for action "status".' };
+			assert.equal(error.isError, true);
+			assert.deepEqual(error.details, errorDetails);
+			assert.deepEqual(JSON.parse(resultText(error.content)), errorDetails);
+
+			const status = await tool.execute("status", { action: "status" } as never, undefined, undefined, ctx);
+			const statusPayload = JSON.parse(resultText(status.content));
+			assert.deepEqual(statusPayload, {
+				capacity: { limit: 5, occupied: 0, available: 5 },
+				active: [],
+				unread: [],
+			});
+			assert.deepEqual(status.details, statusPayload);
+			assert.equal(status.content.length, 1);
+
+			const started = await tool.execute("start", {
+				action: "start",
+				jobs: [{ name: "Blocked", task: "Do work", model: "quick", context: "fresh", access: { enable: ["blocked"] } }],
+			} as never, undefined, undefined, ctx);
+			assert.equal(started.isError, undefined);
+			assert.equal(started.content.length, 1);
+			const payload = JSON.parse(resultText(started.content));
+			assert.equal(payload.jobs.length, 1);
+			assert.equal(payload.jobs[0].name, "Blocked");
+			assert.equal(payload.jobs[0].state, "running");
+			assert.equal(typeof payload.jobs[0].jobId, "string");
+			assert.deepEqual(started.details, payload);
+
+			const deadline = Date.now() + 5000;
+			while (messages.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.ok(messages.length > 0, "expected startup failure notice before teardown");
+		} finally {
+			await emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+});

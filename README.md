@@ -98,4 +98,15 @@ npm run test:rpc
 npm run test:tui
 ```
 
-The integration tests use disposable profiles, a deterministic loopback model provider, and local fixture extensions. The TUI suite requires Python 3 and a working PTY.
+The RPC and TUI integration tests use disposable profiles, checkouts, and session storage, with a deterministic loopback provider and local fixture extensions. They never use a live model or your installed extensions. The TUI suite requires Python 3 and a working PTY.
+
+To list scenarios or run just one while iterating:
+
+```sh
+npm run test:rpc -- --list
+npm run test:rpc -- --scenario happy-path
+npm run test:tui -- --list
+npm run test:tui -- --scenario widget-escape-tree
+```
+
+Full runs stop at the first failure. The runner prints the failing condition, recent fixture and RPC or terminal activity, launch counts, and elapsed time. Set `PSS_KEEP=1` to keep the disposable files and transcripts; the runner prints their path. To check the failure path, run `FIXTURE_FAULT=wrong-start-result npm run test:rpc -- --scenario happy-path`; it should fail promptly with the unexpected fixture response.

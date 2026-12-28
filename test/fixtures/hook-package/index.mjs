@@ -8,6 +8,7 @@ export default function (pi) {
 		execute: async () => ({ content: [] }),
 	});
 	pi.on("before_agent_start", async (event, ctx) => {
+		if (!process.env.PI_SIMPLE_SUBAGENTS_WORKER) return;
 		if (event.prompt.includes("force-model-at-request")) {
 			requestModelChange = true;
 		} else if (event.prompt.includes("force-model")) {
