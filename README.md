@@ -74,7 +74,7 @@ File grants use Picomatch. Use `package.json` for one file or `src/**` for every
 | `result` | `jobId` | Saved outcome and answer; marks the result read |
 | `cancel` | `jobId` | Requests cancellation; the slot stays occupied until the worker stops |
 
-At most five workers can occupy slots, including those cancelling. Admission is all-or-nothing with no queue; after admission, a startup failure affects only its own job. Batch independent work and avoid overlapping edits.
+At most five workers can occupy slots, including those cancelling. Admission is all-or-nothing with no queue; after admission, a startup failure affects only its own job. Batch independent work and avoid overlapping edits. After starting jobs, the orchestrator can end its turn; completion notices will wake it.
 
 Wait for the completion notice before calling `result`. Do not poll for completion or read the inbox directly. Notices contain the outcome and runtime, not the answer. They use Pi's normal follow-up queue and can wake an idle orchestrator. Escape interrupts the current orchestrator run, not its workers. A completion notice dropped by Escape can be sent again; a delivered notice is not replayed. The inbox persists independently of notices and reloads.
 

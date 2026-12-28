@@ -18,6 +18,7 @@ import { loadCatalog, type Catalog } from "./settings.ts";
 import { snapshotTools } from "./worker-loadout.ts";
 
 const STATUS_KEY = "pi-simple-subagents";
+const START_GUIDANCE = "You can end your turn now; completion notices will wake you. Continue only if you already have other work. Don’t duplicate delegated tasks, sleep, or poll. Call `result` after the notice arrives.";
 
 type ErrorDetails = { code: string; message: string };
 
@@ -30,11 +31,10 @@ function errorResult(error: ToolError) {
 	};
 }
 
-function successResult(payload: unknown) {
-	return {
-		content: [{ type: "text" as const, text: JSON.stringify(payload) }],
-		details: payload,
-	};
+function successResult(payload: unknown, guidance?: string) {
+	const content = [{ type: "text" as const, text: JSON.stringify(payload) }];
+	if (guidance) content.push({ type: "text", text: guidance });
+	return { content, details: payload };
 }
 
 export default function simpleSubagents(pi: ExtensionAPI) {
@@ -152,7 +152,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 								toolCallId,
 								projectTrusted: ctx.isProjectTrusted(),
 							};
-							return successResult(current.start(input.jobs, snapshot));
+							return successResult(current.start(input.jobs, snapshot), START_GUIDANCE);
 						}
 						case "status":
 							return successResult(await current.status());

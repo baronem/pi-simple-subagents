@@ -53,8 +53,8 @@ async function renderers() {
 	return {
 		call: (args: unknown, expanded: boolean) =>
 			lines(renderCall(args, theme, { args, expanded } as Parameters<RenderCall>[2])),
-		result: (text: string, expanded: boolean, isError = false) => lines(renderResult(
-			{ content: [{ type: "text", text }], details: undefined },
+		result: (text: string | string[], expanded: boolean, isError = false) => lines(renderResult(
+			{ content: (typeof text === "string" ? [text] : text).map((text) => ({ type: "text", text })), details: undefined },
 			{ expanded, isPartial: false }, theme, { expanded, isError } as Parameters<RenderResult>[3],
 		)),
 	};
@@ -81,10 +81,13 @@ test("subagent result expansion shows full start, cancel, and status payloads", 
 		unread: [{ jobId: "older", name: "finished worker", outcome: "completed" }],
 	};
 	const batch = { jobs: [start, { ...start, jobId: "other" }] };
-	assert.equal(result(JSON.stringify(batch), false), "✓ 2 jobs accepted");
+	const guidance = "You can end your turn now; completion notices will wake you.";
+	const startContent = [JSON.stringify(batch), guidance];
+	assert.equal(result(startContent, false), "✓ 2 jobs accepted");
+	assert.equal(result(startContent, true), `${JSON.stringify(batch, null, 2)}\n${guidance}`);
 	assert.equal(result(JSON.stringify(cancel), false), "✓ worker (job) cancelling");
 	assert.equal(result(JSON.stringify(status), false), "workers 1/5 active, 1 unread");
-	for (const payload of [batch, cancel, status]) {
+	for (const payload of [cancel, status]) {
 		assert.deepEqual(JSON.parse(result(JSON.stringify(payload), true)), payload);
 	}
 });

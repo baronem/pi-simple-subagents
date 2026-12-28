@@ -20,6 +20,7 @@ const cliPath = resolvePiCliPath(getPackageDir(), process.argv[1]);
 const fixturePackage = join(fixtures, "fixture-package");
 const hookPackage = join(fixtures, "hook-package");
 const crashPackage = join(fixtures, "crash-package");
+const guidance = "You can end your turn now; completion notices will wake you. Continue only if you already have other work. Don’t duplicate delegated tasks, sleep, or poll. Call `result` after the notice arrives.";
 const ownerKey = "SIMPLE_SUBAGENT_TEST_OWNER";
 const deadlineMs = 25_000;
 
@@ -276,7 +277,8 @@ const scenarios: Record<string, (s: Scenario) => Promise<void>> = {
 		await s.prompt("delegate-primary type=scout context=fresh task=echo-tools");
 		const { message, result, job } = await s.startedJob();
 		assert.deepEqual(message.details, result);
-		assert.equal(message.content.length, 1);
+		assert.equal(message.content.length, 2);
+		assert.deepEqual(message.content[1], { type: "text", text: guidance });
 		assert.equal(job.name, "Fixture scout");
 		await s.answer(job.jobId, "completed");
 		const record = await s.inbox(sessionId, job.jobId, true);

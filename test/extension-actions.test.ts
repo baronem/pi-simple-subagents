@@ -106,7 +106,7 @@ test("ephemeral sessions without both a session directory and file never registe
 	});
 });
 
-test("tool execution returns structured errors, status payloads, and accepted jobs", async () => {
+test("tool execution returns structured errors, status payloads, and one start guidance block", async () => {
 	await withAgent(async (agentDir) => {
 		await writeSettings(agentDir, {
 			blocked: { description: "Uninstalled fixture capability", packages: ["git:missing-profile/not-installed"], tools: ["fixture_tool"] },
@@ -138,13 +138,17 @@ test("tool execution returns structured errors, status payloads, and accepted jo
 				jobs: [{ name: "Blocked", task: "Do work", model: "quick", context: "fresh", access: { enable: ["blocked"] } }],
 			} as never, undefined, undefined, ctx);
 			assert.equal(started.isError, undefined);
-			assert.equal(started.content.length, 1);
+			assert.equal(started.content.length, 2);
 			const payload = JSON.parse(resultText(started.content));
 			assert.equal(payload.jobs.length, 1);
 			assert.equal(payload.jobs[0].name, "Blocked");
 			assert.equal(payload.jobs[0].state, "running");
 			assert.equal(typeof payload.jobs[0].jobId, "string");
 			assert.deepEqual(started.details, payload);
+			assert.equal(
+				started.content[1]?.type === "text" ? started.content[1].text : undefined,
+				"You can end your turn now; completion notices will wake you. Continue only if you already have other work. Don’t duplicate delegated tasks, sleep, or poll. Call `result` after the notice arrives.",
+			);
 
 			const deadline = Date.now() + 5000;
 			while (messages.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
