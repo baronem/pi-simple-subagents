@@ -72,6 +72,7 @@ interface Harness {
 	adapter: FakeAdapter;
 	inbox: InboxStore;
 	notices: Array<{ jobId: string; name: string; outcome: Outcome; inboxAtNotice: string }>;
+	nudges: number[];
 	warnings: string[];
 	widgetUpdates: Array<string[] | undefined>;
 	setMono(ms: number): void;
@@ -95,7 +96,7 @@ async function makeHarness(options: {
 	settingsGate?: Promise<void>; autoCancel?: boolean; cleanupConfirmTimeoutMs?: number;
 	makeJobId?: () => string; failFork?: string; reminderMinutes?: number;
 	armReminder?: import("../src/supervisor.ts").SupervisorDeps["armReminder"];
-	sendReminder?: (message: string) => void; inboxGate?: boolean;
+	sendReminder?: (message: string) => void; inboxGate?: boolean; throwNudge?: boolean;
 } = {}): Promise<Harness> {
 	const dir = await mkdtemp(join(tmpdir(), "pss-sup-"));
 	const inbox = new InboxStore(join(dir, "inbox", "main.json"), { gateDir: options.inboxGate ? join(dir, "gate") : undefined });
@@ -103,6 +104,7 @@ async function makeHarness(options: {
 	adapter.autoCancel = options.autoCancel ?? true;
 	let mono = 1000;
 	const notices: Harness["notices"] = [];
+	const nudges: number[] = [];
 	const warnings: string[] = [];
 	const widgetUpdates: Harness["widgetUpdates"] = [];
 	let jobCounter = 0;
@@ -130,6 +132,10 @@ async function makeHarness(options: {
 			}
 			notices.push({ ...notice, inboxAtNotice });
 		},
+		sendNudge: () => {
+			nudges.push(mono);
+			if (options.throwNudge) throw new Error("fixture nudge failed");
+		},
 		onStatusChange: (rows) => widgetUpdates.push(rows),
 		notifyWarning: (message) => warnings.push(message),
 		nowMono: () => mono,
@@ -143,6 +149,7 @@ async function makeHarness(options: {
 		adapter,
 		inbox,
 		notices,
+		nudges,
 		warnings,
 		widgetUpdates,
 		setMono: (ms) => {
@@ -763,6 +770,228 @@ test("completions during Escape settlement send once and navigation clears recov
 		h.supervisor.settled(true);
 		assert.equal(h.notices.length, 1);
 	} finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
+});
+
+test("completion nudge waits 30 seconds from queueing and fires once without acknowledging", async () => {
+	const h = await makeHarness();
+	try {
+		const started = startOne(h, startInput);
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		h.setMono(10_000);
+		h.adapter.handles[0]!.complete("answer");
+		await waitFor(() => h.notices.length === 1, "completion notice");
+
+		h.setMono(39_999);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, []);
+
+		const widgetCount = h.widgetUpdates.length;
+		h.setMono(40_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "fires at exactly 30 seconds");
+		assert.equal(h.widgetUpdates.length, widgetCount, "nudge does not refresh or remove the row");
+		assert.equal(h.notices.length, 1, "nudge does not repost the completion notice");
+		assert.equal((await h.supervisor.status()).unread.length, 1, "nudge does not mark the result read");
+
+		h.setMono(80_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "a notice is covered at most once");
+		assert.equal((await h.supervisor.result(started.jobId)).message, "answer");
+
+		h.supervisor.acknowledge(started.jobId);
+		h.setMono(120_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "delivery discards nudge state");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("completion nudge batches overdue notices and lets a younger notice qualify later", async () => {
+	const h = await makeHarness();
+	try {
+		h.supervisor.start([
+			{ ...startInput, name: "A" },
+			{ ...startInput, name: "B" },
+			{ ...startInput, name: "C" },
+		], h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 3, "worker launches");
+		h.setMono(10_000);
+		h.adapter.handles[0]!.complete("a");
+		h.adapter.handles[1]!.complete("b");
+		await waitFor(() => h.notices.length === 2, "first two notices");
+		h.setMono(25_000);
+		h.adapter.handles[2]!.complete("c");
+		await waitFor(() => h.notices.length === 3, "third notice");
+
+		h.setMono(39_999);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, []);
+
+		h.setMono(40_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "one nudge covers both overdue notices");
+
+		h.setMono(54_999);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "younger notice is not covered early");
+
+		// Backlog never clears: A and B are still pending and acknowledged nowhere.
+		h.setMono(55_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000, 55_000], "younger notice triggers its own nudge");
+
+		h.setMono(90_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000, 55_000]);
+		assert.equal(h.notices.length, 3);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("acknowledged or absent pending notices do not produce a nudge", async () => {
+	const h = await makeHarness();
+	try {
+		h.setMono(40_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [], "no pending notices");
+
+		const started = startOne(h, startInput);
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		h.setMono(50_000);
+		h.adapter.handles[0]!.complete("answer");
+		await waitFor(() => h.notices.length === 1, "completion notice");
+		h.supervisor.acknowledge(started.jobId);
+		h.setMono(80_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [], "acknowledged before threshold");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("completion held during Escape starts aging on first send and is not nudged during recovery", async () => {
+	const h = await makeHarness();
+	try {
+		startOne(h, startInput);
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		const interrupt = new AbortController();
+		h.supervisor.observeEscape(interrupt.signal);
+		interrupt.abort();
+		h.setMono(10_000);
+		h.adapter.handles[0]!.complete("held");
+		await waitFor(async () => (await h.supervisor.status()).unread.length === 1, "saved result");
+		assert.equal(h.notices.length, 0, "delivery is held during Escape recovery");
+
+		h.setMono(50_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [], "held notice has not started aging and recovery blocks nudges");
+
+		h.supervisor.settled(true);
+		assert.equal(h.notices.length, 1, "notice is sent after recovery");
+		h.setMono(79_999);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, []);
+		h.setMono(80_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [80_000]);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("Escape resend preserves original queue age and nudged state", async () => {
+	const h = await makeHarness();
+	try {
+		h.supervisor.start([
+			{ ...startInput, name: "A" },
+			{ ...startInput, name: "B" },
+		], h.snapshot());
+		await waitFor(() => h.adapter.handles.length === 2, "worker launches");
+		h.setMono(10_000);
+		h.adapter.handles[0]!.complete("a");
+		await waitFor(() => h.notices.length === 1, "first notice");
+		h.setMono(25_000);
+		h.adapter.handles[1]!.complete("b");
+		await waitFor(() => h.notices.length === 2, "second notice");
+
+		h.setMono(40_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "only A is overdue at 40s");
+
+		h.setMono(45_000);
+		const escape = new AbortController();
+		h.supervisor.observeEscape(escape.signal);
+		escape.abort();
+		h.setMono(55_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "Escape recovery holds back nudges");
+		h.supervisor.settled(true);
+		assert.equal(h.notices.length, 4, "both pending notices are resent once");
+
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000, 55_000], "B retains its original queue age; A stays covered");
+		h.setMono(100_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000, 55_000]);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("navigation and teardown discard pending completion nudge state", async () => {
+	const h = await makeHarness();
+	try {
+		startOne(h, startInput);
+		await waitFor(() => h.adapter.handles.length === 1, "first worker launch");
+		h.setMono(10_000);
+		h.adapter.handles[0]!.complete("navigated");
+		await waitFor(() => h.notices.length === 1, "completion notice");
+		h.setMono(40_000);
+		await h.supervisor.handleSessionTree();
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [], "committed navigation clears pending notices");
+
+		startOne(h, startInput);
+		await waitFor(() => h.adapter.handles.length === 2, "second worker launch");
+		h.adapter.handles[1]!.complete("shutdown");
+		await waitFor(() => h.notices.length === 2, "second completion notice");
+		h.setMono(80_000);
+		await h.supervisor.shutdown();
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [], "teardown clears pending notices");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed nudge send is best effort and does not alter delivery", async () => {
+	const h = await makeHarness({ throwNudge: true });
+	try {
+		const started = startOne(h, startInput);
+		await waitFor(() => h.adapter.handles.length === 1, "worker launch");
+		h.setMono(10_000);
+		h.adapter.handles[0]!.complete("answer");
+		await waitFor(() => h.notices.length === 1, "completion notice");
+		h.setMono(40_000);
+		assert.doesNotThrow(() => h.supervisor.maybeNudgeCompletionNotices());
+		assert.deepEqual(h.nudges, [40_000]);
+		h.setMono(80_000);
+		h.supervisor.maybeNudgeCompletionNotices();
+		assert.deepEqual(h.nudges, [40_000], "covered notice is not retried after a failed nudge");
+		assert.equal(h.notices.length, 1);
+		assert.equal((await h.supervisor.result(started.jobId)).message, "answer");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
 });
 
 test("finish releases capacity, queue recovery resends only undelivered notices", async () => {

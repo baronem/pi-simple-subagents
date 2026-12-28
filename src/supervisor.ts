@@ -37,6 +37,7 @@ export interface SupervisorDeps {
 	catalog: Catalog;
 	resolveLoadout?: typeof resolveLoadout;
 	sendNotice: (notice: CompletionNotice) => void;
+	sendNudge: () => void;
 	sendReminder?: (message: string) => void;
 	armReminder?: (callback: () => void, delayMs: number) => () => void;
 	onStatusChange: (rows: string[] | undefined) => void;
@@ -98,6 +99,13 @@ export interface StatusPayload {
 }
 
 const TOOL_REVEAL_DELAY_MS = 250;
+const COMPLETION_NUDGE_DELAY_MS = 30_000;
+
+interface PendingCompletion {
+	notice: CompletionNotice;
+	queuedAtMono?: number;
+	nudged: boolean;
+}
 
 function formatElapsed(ms: number): string {
 	const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -132,7 +140,7 @@ export class Supervisor {
 	private readonly deps: SupervisorDeps & Required<Pick<SupervisorDeps, "resolveLoadout" | "nowWall" | "nowMono" | "makeJobId" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">>;
 	private readonly finishedRows = new Map<string, Job>();
 	private readonly saving = new Map<string, Job>();
-	private readonly pending = new Map<string, CompletionNotice>();
+	private readonly pending = new Map<string, PendingCompletion>();
 	private escapeBatch?: Set<string>;
 
 	acknowledge(jobId: string): void {
@@ -157,16 +165,32 @@ export class Supervisor {
 		this.escapeBatch = undefined;
 		if (!batch) return;
 		for (const id of batch) {
-			const notice = this.pending.get(id);
-			if (notice && (aborted || this.held.delete(id))) this.deliver(notice);
+			const entry = this.pending.get(id);
+			if (entry && (aborted || this.held.delete(id))) this.deliver(entry);
 		}
 		this.held.clear();
 	}
 
 	private readonly held = new Set<string>();
 
-	private deliver(notice: CompletionNotice): void {
-		try { this.deps.sendNotice(notice); } catch { /* inbox remains durable */ }
+	private deliver(entry: PendingCompletion): void {
+		// Age starts with the first actual send, not while Escape recovery holds delivery.
+		if (entry.queuedAtMono === undefined) entry.queuedAtMono = this.deps.nowMono();
+		try { this.deps.sendNotice(entry.notice); } catch { /* inbox remains durable */ }
+	}
+
+	maybeNudgeCompletionNotices(): void {
+		if (this.disposed || this.escapeBatch || this.pending.size === 0) return;
+		const nowMono = this.deps.nowMono();
+		let eligible = false;
+		for (const entry of this.pending.values()) {
+			if (entry.nudged || entry.queuedAtMono === undefined) continue;
+			if (nowMono - entry.queuedAtMono < COMPLETION_NUDGE_DELAY_MS) continue;
+			entry.nudged = true;
+			eligible = true;
+		}
+		if (!eligible) return;
+		try { this.deps.sendNudge(); } catch { /* nudge is best effort */ }
 	}
 
 	private readonly active = new Map<string, Job>();
@@ -438,12 +462,12 @@ export class Supervisor {
 			return;
 		}
 		if (this.isVisible(job)) {
-			const notice = { jobId: job.jobId, name: job.name, outcome: resultOutcome, runtime };
-			this.pending.set(job.jobId, notice);
+			const entry: PendingCompletion = { notice: { jobId: job.jobId, name: job.name, outcome: resultOutcome, runtime }, nudged: false };
+			this.pending.set(job.jobId, entry);
 			if (this.escapeBatch) {
 				this.escapeBatch.add(job.jobId);
 				this.held.add(job.jobId);
-			} else this.deliver(notice);
+			} else this.deliver(entry);
 		}
 	}
 

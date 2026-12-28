@@ -12,7 +12,8 @@ type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 function createApi() {
 	const tools = new Map<string, Tool>();
 	const handlers = new Map<string, Handler[]>();
-	const messages: unknown[] = [];
+	type SendMessage = Parameters<ExtensionAPI["sendMessage"]>;
+	const sent: Array<{ message: SendMessage[0]; options: SendMessage[1] }> = [];
 	const pi = {
 		registerTool(definition: Tool) {
 			tools.set(definition.name, definition);
@@ -26,8 +27,8 @@ function createApi() {
 				handlers.set(event, current.filter((entry) => entry !== handler));
 			};
 		},
-		sendMessage(message: unknown) {
-			messages.push(message);
+		sendMessage(...[message, options]: SendMessage) {
+			sent.push({ message, options });
 		},
 		getActiveTools: () => [],
 		getAllTools: () => [],
@@ -36,7 +37,7 @@ function createApi() {
 	const emit = async (event: string, payload: unknown, ctx: ExtensionContext) => {
 		for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
 	};
-	return { tools, messages, emit };
+	return { tools, sent, emit };
 }
 
 async function withAgent(fn: (agentDir: string) => Promise<void>): Promise<void> {
@@ -64,9 +65,13 @@ async function writeSettings(agentDir: string, capabilities: Record<string, unkn
 	);
 }
 
-function context(session: { dir?: string; file?: string } = {}): ExtensionToolContext {
+function context(
+	session: { dir?: string; file?: string } = {},
+	options: { mode?: "rpc" | "tui"; onWidget?: (rows: unknown) => void } = {},
+): ExtensionToolContext {
+	const mode = options.mode ?? "rpc";
 	return {
-		mode: "rpc",
+		mode,
 		hasUI: false,
 		cwd: "/unused",
 		modelRegistry: { find: (provider: string, id: string) => (provider === "fixture" && id === "model" ? { reasoning: false } : undefined) },
@@ -77,7 +82,13 @@ function context(session: { dir?: string; file?: string } = {}): ExtensionToolCo
 			getBranch: () => [],
 		},
 		isProjectTrusted: () => false,
-		ui: { notify() {}, setWidget() {} },
+		ui: {
+			notify() {},
+			setWidget(_key: string, rows: unknown) {
+				options.onWidget?.(rows);
+			},
+			...(mode === "tui" ? { onTerminalInput: () => () => {} } : {}),
+		},
 		tools: [],
 		executeTool: async () => {
 			throw new Error("unused");
@@ -111,7 +122,7 @@ test("tool execution returns structured errors, status payloads, and one start g
 		await writeSettings(agentDir, {
 			blocked: { description: "Uninstalled fixture capability", packages: ["git:missing-profile/not-installed"], tools: ["fixture_tool"] },
 		});
-		const { tools, messages, emit } = createApi();
+		const { tools, sent, emit } = createApi();
 		const ctx = context({ dir: "/unused", file: "/unused/primary.jsonl" });
 		await emit("session_start", { type: "session_start" }, ctx);
 		const tool = tools.get("subagent");
@@ -151,8 +162,82 @@ test("tool execution returns structured errors, status payloads, and one start g
 			);
 
 			const deadline = Date.now() + 5000;
-			while (messages.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-			assert.ok(messages.length > 0, "expected startup failure notice before teardown");
+			while (sent.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.ok(sent.length > 0, "expected startup failure notice before teardown");
+		} finally {
+			await emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+});
+
+test("turn_end sends one steering nudge for an overdue completion without acknowledging it", async (t) => {
+	await withAgent(async (agentDir) => {
+		await writeSettings(agentDir, {
+			blocked: { description: "Uninstalled fixture capability", packages: ["git:missing-profile/not-installed"], tools: ["fixture_tool"] },
+		});
+		const { tools, sent, emit } = createApi();
+		let latestWidget: unknown;
+		const ctx = context(
+			{ dir: "/unused", file: "/unused/primary.jsonl" },
+			{ mode: "tui", onWidget: (rows) => { latestWidget = rows; } },
+		);
+		let mono = 1000;
+		t.mock.method(performance, "now", () => mono);
+		const nudges = () => sent.filter(({ message }) => message.customType === "pi-simple-subagents-nudge");
+		const turnEnd = (outcome: string, toolResults: unknown[] = [{}]) => ({ type: "turn_end", outcome, toolResults });
+		try {
+			await emit("session_start", { type: "session_start" }, ctx);
+			const tool = tools.get("subagent");
+			assert.ok(tool);
+			const started = await tool.execute(
+				"start-nudge",
+				{
+					action: "start",
+					jobs: [{ name: "Blocked", task: "Do work", model: "quick", context: "fresh", access: { enable: ["blocked"] } }],
+				} as never,
+				undefined,
+				undefined,
+				ctx,
+			);
+			assert.equal(started.isError, undefined);
+			const completion = () => sent.find(({ message }) => message.customType === "pi-simple-subagents");
+			const deadline = Date.now() + 5000;
+			while (!completion() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+			const notice = completion();
+			assert.ok(notice, "expected startup failure completion notice");
+			assert.deepEqual(notice.options, { triggerTurn: true, deliverAs: "followUp" });
+
+			mono += 29_999;
+			await emit("turn_end", turnEnd("completed"), ctx);
+			assert.equal(nudges().length, 0, "must not nudge before 30 seconds");
+
+			mono += 1;
+			await emit("turn_end", turnEnd("completed", []), ctx);
+			await emit("turn_end", turnEnd("aborted"), ctx);
+			await emit("turn_end", turnEnd("error"), ctx);
+			await emit("turn_end", turnEnd("completed"), { ...ctx, signal: AbortSignal.abort() });
+			assert.equal(nudges().length, 0, "must not nudge on non-tool, aborted, or error turns");
+
+			await emit("turn_end", turnEnd("completed"), ctx);
+			assert.equal(nudges().length, 1);
+			const nudge = nudges()[0]!;
+			assert.deepEqual(nudge.message, {
+				customType: "pi-simple-subagents-nudge",
+				content: "Some subagents have finished. Let their completion notices come through before picking up more work.",
+				display: false,
+			});
+			assert.deepEqual(nudge.options, { triggerTurn: true, deliverAs: "steer" });
+
+			assert.ok(Array.isArray(latestWidget) && latestWidget.some((row) => typeof row === "string" && row.includes("Blocked")));
+			const widgetBeforeAck = latestWidget;
+			// Even a custom message with a matching job ID must not acknowledge unless it is a completion.
+			await emit("message_start", { message: { ...nudge.message, role: "custom", details: notice.message.details } }, ctx);
+			assert.deepEqual(latestWidget, widgetBeforeAck, "nudge message_start must not acknowledge the completion");
+
+			await emit("message_start", { message: { ...notice.message, role: "custom" } }, ctx);
+			assert.equal(latestWidget, undefined, "observing the real completion must clear its widget row");
+			await emit("turn_end", turnEnd("completed"), ctx);
+			assert.equal(nudges().length, 1);
 		} finally {
 			await emit("session_shutdown", { type: "session_shutdown" }, ctx);
 		}

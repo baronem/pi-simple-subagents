@@ -83,6 +83,16 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 					{ triggerTurn: true, deliverAs: "followUp" },
 				);
 			},
+			sendNudge: () => {
+				pi.sendMessage(
+					{
+						customType: `${STATUS_KEY}-nudge`,
+						content: "Some subagents have finished. Let their completion notices come through before picking up more work.",
+						display: false,
+					},
+					{ triggerTurn: true, deliverAs: "steer" },
+				);
+			},
 			onStatusChange: (rows) => {
 				try {
 					if (latestCtx?.mode === "tui") latestCtx.ui.setWidget(STATUS_KEY, rows, { placement: "belowEditor" });
@@ -306,6 +316,11 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 		if (message.role !== "custom" || message.customType !== STATUS_KEY) return;
 		const id = (message.details as { jobId?: unknown } | undefined)?.jobId;
 		if (typeof id === "string") supervisor?.acknowledge(id);
+	});
+	pi.on("turn_end", (event, ctx) => {
+		// An abort during tools can leave the assistant response itself completed.
+		if (event.outcome !== "completed" || event.toolResults.length === 0 || ctx.signal?.aborted) return;
+		supervisor?.maybeNudgeCompletionNotices();
 	});
 	pi.on("agent_settled", (event) => { supervisor?.settled(event.aborted); });
 
