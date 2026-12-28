@@ -41,6 +41,8 @@ export interface SupervisorDeps {
 	sendReminder?: (message: string) => void;
 	armReminder?: (callback: () => void, delayMs: number) => () => void;
 	onStatusChange: (rows: string[] | undefined) => void;
+	/** Optional styling applied to finished rows while their completion notices are pending. */
+	styleFinishedRow?: (row: string) => string;
 	notifyWarning?: (message: string) => void;
 	/** Test seam: fired synchronously when navigation invalidates generation. */
 	onGenerationInvalidated?: () => void;
@@ -117,6 +119,7 @@ function formatElapsed(ms: number): string {
 export function formatStatusWidget(
 	jobs: ReadonlyArray<Pick<Job, "name" | "model" | "inherited" | "finishedRuntime" | "activity" | "startedMono">>,
 	nowMono: number,
+	styleFinishedRow?: (row: string) => string,
 ): string[] | undefined {
 	if (jobs.length === 0) return undefined;
 	return jobs.map((job) => {
@@ -125,7 +128,11 @@ export function formatStatusWidget(
 		const { phase, tool, startedMono } = job.activity;
 		const activity = phase === "responding" ? "thinking" : phase === "tool" ? tool || phase : phase;
 		const label = `${job.inherited ? "●" : "○"} [${job.model}] ${name} · `;
-		return label + (job.finishedRuntime ? `finished · ${job.finishedRuntime} total` : `${activity} · ${formatElapsed(nowMono - startedMono)} / ${formatElapsed(nowMono - job.startedMono)}`);
+		if (job.finishedRuntime) {
+			const row = label + `finished · ${job.finishedRuntime} total`;
+			return styleFinishedRow ? styleFinishedRow(row) : row;
+		}
+		return label + `${activity} · ${formatElapsed(nowMono - startedMono)} / ${formatElapsed(nowMono - job.startedMono)}`;
 	});
 }
 
@@ -695,7 +702,7 @@ export class Supervisor {
 			const jobs = [...this.active.values(), ...this.finishedRows.values()].filter((job) => job.generation === this.generation).map((job) =>
 				job.widgetActivityOverride ? { ...job, activity: job.widgetActivityOverride } : job,
 			);
-			this.deps.onStatusChange(formatStatusWidget(jobs, this.deps.nowMono()));
+			this.deps.onStatusChange(formatStatusWidget(jobs, this.deps.nowMono(), this.deps.styleFinishedRow));
 		} catch {
 			/* widget is best effort */
 		}

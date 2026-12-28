@@ -18,6 +18,7 @@ import { loadCatalog, type Catalog } from "./settings.ts";
 import { snapshotTools } from "./worker-loadout.ts";
 
 const STATUS_KEY = "pi-simple-subagents";
+const styleFinishedRow = (row: string) => `\x1b[38;2;80;87;91m${row}\x1b[39m`;
 const START_GUIDANCE = "You can end your turn now; completion notices will wake you. Continue only if you already have other work. Don’t duplicate delegated tasks, sleep, or poll. Call `result` after the notice arrives.";
 
 type ErrorDetails = { code: string; message: string };
@@ -100,6 +101,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 					/* ignore */
 				}
 			},
+			styleFinishedRow: ctx.mode === "tui" ? styleFinishedRow : undefined,
 			notifyWarning,
 			onGenerationInvalidated: () => {
 				const dir = process.env.PSS_TEST_MARKER_DIR;

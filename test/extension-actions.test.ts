@@ -229,6 +229,10 @@ test("turn_end sends one steering nudge for an overdue completion without acknow
 			assert.deepEqual(nudge.options, { triggerTurn: true, deliverAs: "steer" });
 
 			assert.ok(Array.isArray(latestWidget) && latestWidget.some((row) => typeof row === "string" && row.includes("Blocked")));
+			assert.match(
+				latestWidget[0] as string,
+				/^\x1b\[38;2;80;87;91m○ \[quick\] Blocked · finished · \d+s total\x1b\[39m$/,
+			);
 			const widgetBeforeAck = latestWidget;
 			// Even a custom message with a matching job ID must not acknowledge unless it is a completion.
 			await emit("message_start", { message: { ...nudge.message, role: "custom", details: notice.message.details } }, ctx);

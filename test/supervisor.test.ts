@@ -653,6 +653,33 @@ test("widget formats one row per job in order, with activity and total elapsed",
 	assert.equal(formatStatusWidget([], 104900), undefined);
 });
 
+test("widget styling hook colors only finished rows and leaves plain formatting unchanged", () => {
+	const jobs = [
+		{
+			model: "edit", inherited: false,
+			name: "Active",
+			startedMono: 1000,
+			activity: { phase: "responding" as const, startedAt: "", startedMono: 101000 },
+		},
+		{
+			model: "scout", inherited: false,
+			name: "Done",
+			startedMono: 1000,
+			finishedRuntime: "5s",
+			activity: { phase: "responding" as const, startedAt: "", startedMono: 1000 },
+		},
+	];
+	const styleFinishedRow = (row: string) => `\x1b[38;2;80;87;91m${row}\x1b[39m`;
+	assert.deepEqual(formatStatusWidget(jobs, 104900), [
+		"○ [edit] Active · thinking · 3s / 1m43s",
+		"○ [scout] Done · finished · 5s total",
+	]);
+	assert.deepEqual(formatStatusWidget(jobs, 104900, styleFinishedRow), [
+		"○ [edit] Active · thinking · 3s / 1m43s",
+		"\x1b[38;2;80;87;91m○ [scout] Done · finished · 5s total\x1b[39m",
+	]);
+});
+
 test("unconfirmed cleanup keeps the slot occupied and sends no notice until confirmed", async () => {
 	const h = await makeHarness({ autoCancel: false, cleanupConfirmTimeoutMs: 60 });
 	try {
