@@ -80,7 +80,9 @@ Wait for the completion notice before calling `result`. Do not poll for completi
 
 Pi drains the follow-up queue when the orchestrator would otherwise stop, so continued tool use can delay a notice even after its result is saved. Once a notice has waited at least 30 seconds, the extension can send a one-time steering nudge at a tool-turn boundary. The nudge is a hint, not a delivery deadline. The actual notice stays on the follow-up queue.
 
-The widget starts with `○` for explicit access or `●` for inherited access, followed by the model alias, job name, current activity, and elapsed times. A finished row holds its final runtime until the notice appears and does not consume a slot. Workers still running get recurring reminders with elapsed time and the saved session path. Set `longRunningReminderMinutes` to `0` to disable reminders; they are not timeouts.
+The widget starts with `○` for explicit access or `●` for inherited access, followed by the model alias, job name, current activity, and elapsed times. A finished row holds its final runtime until the notice appears and does not consume a slot.
+
+Long-running workers get visible steering reminders every 10 minutes by default. Each includes elapsed time and the worker’s session path. A reminder can wake an idle orchestrator or reach a busy one after its current tool batch. These are not timeouts. Set `longRunningReminderMinutes` to change the interval, or `0` to disable reminders.
 
 Worker transcripts are named `SUBAGENT: <name>` and can be reopened with `/resume`; reopening never reruns a task. Use `result` rather than reopening the transcript to collect the answer. Committing a branch or session change cancels outgoing workers without sending their notices into the new context. Dismissing a picker does not. Reloading or quitting also cancels outgoing workers.
 

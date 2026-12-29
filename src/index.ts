@@ -72,7 +72,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 					request,
 				),
 			catalog,
-			sendReminder: (content) => pi.sendMessage({ customType: `${STATUS_KEY}-reminder`, content, display: true }, { triggerTurn: true, deliverAs: "followUp" }),
+			sendReminder: (content) => pi.sendMessage({ customType: `${STATUS_KEY}-reminder`, content, display: true }, { triggerTurn: true, deliverAs: "steer" }),
 			sendNotice: ({ jobId, name, outcome, runtime }) => {
 				pi.sendMessage(
 					{

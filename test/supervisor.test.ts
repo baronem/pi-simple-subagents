@@ -756,7 +756,7 @@ test("reminders use repeating monotonic intervals and stop on cancellation", asy
 		assert.equal(timer?.delay, 1);
 		h.setMono(601_000);
 		timer?.callback();
-		assert.equal(reminders[0], `“Job” has been running for 10m. Worker session: ${join(h.dir, "worker.jsonl")}. If you need to check progress, skim the recent activity.`);
+		assert.equal(reminders[0], `“Job” has been running for 10m. Worker session: ${join(h.dir, "worker.jsonl")}. If needed, skim recent activity for signs of progress, loops, or blockers.`);
 		assert.equal(timer?.delay, 600_000);
 		h.setMono(1_201_000);
 		timer?.callback();

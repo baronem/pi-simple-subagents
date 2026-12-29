@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import simpleSubagents from "../index.ts";
+import { CANCELLED_MESSAGE, RpcWorkerAdapter, type WorkerHandle, type WorkerOutcome } from "../src/worker.ts";
 
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -53,14 +54,14 @@ async function withAgent(fn: (agentDir: string) => Promise<void>): Promise<void>
 	}
 }
 
-async function writeSettings(agentDir: string, capabilities: Record<string, unknown> = {}): Promise<void> {
+async function writeSettings(agentDir: string, capabilities: Record<string, unknown> = {}, longRunningReminderMinutes = 0): Promise<void> {
 	await mkdir(join(agentDir, "pi-simple-subagents"), { recursive: true });
 	await writeFile(
 		join(agentDir, "pi-simple-subagents", "settings.json"),
 		JSON.stringify({
 			models: { quick: { model: "fixture/model", thinking: "off", description: "Fixture" } },
 			capabilities,
-			longRunningReminderMinutes: 0,
+			longRunningReminderMinutes,
 		}),
 	);
 }
@@ -164,6 +165,43 @@ test("tool execution returns structured errors, status payloads, and one start g
 			const deadline = Date.now() + 5000;
 			while (sent.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
 			assert.ok(sent.length > 0, "expected startup failure notice before teardown");
+		} finally {
+			await emit("session_shutdown", { type: "session_shutdown" }, ctx);
+		}
+	});
+});
+
+test("long-running reminders are visible steering messages that can wake the parent", async (t) => {
+	await withAgent(async (agentDir) => {
+		await writeSettings(agentDir, {}, 0.001);
+		t.mock.method(RpcWorkerAdapter.prototype, "launch", (): WorkerHandle => {
+			let finish!: (outcome: WorkerOutcome) => void;
+			const done = new Promise<WorkerOutcome>((resolve) => { finish = resolve; });
+			return {
+				done,
+				pid: undefined,
+				async cancel() { finish({ kind: "cancelled", message: CANCELLED_MESSAGE }); },
+			};
+		});
+		const { tools, sent, emit } = createApi();
+		const ctx = context({ dir: agentDir, file: join(agentDir, "primary.jsonl") });
+		try {
+			await emit("session_start", { type: "session_start" }, ctx);
+			const tool = tools.get("subagent");
+			assert.ok(tool);
+			const started = await tool.execute("start-reminder", {
+				action: "start",
+				jobs: [{ name: "Working", task: "Do work", model: "quick", context: "fresh", access: "inherit" }],
+			} as never, undefined, undefined, ctx);
+			assert.equal(started.isError, undefined);
+
+			const deadline = Date.now() + 5000;
+			while (sent.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+			const reminder = sent[0];
+			assert.ok(reminder, "expected long-running reminder");
+			assert.equal(reminder.message.customType, "pi-simple-subagents-reminder");
+			assert.equal(reminder.message.display, true);
+			assert.deepEqual(reminder.options, { triggerTurn: true, deliverAs: "steer" });
 		} finally {
 			await emit("session_shutdown", { type: "session_shutdown" }, ctx);
 		}

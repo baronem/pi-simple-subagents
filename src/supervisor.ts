@@ -385,7 +385,7 @@ export class Supervisor {
 			if (job.cancelRequested || job.finished || job.crashPublication || job.generation !== this.generation) return;
 			const elapsed = this.deps.nowMono() - job.startedMono;
 			if (elapsed >= interval * period) {
-				try { this.deps.sendReminder?.(`“${job.name}” has been running for ${formatElapsed(elapsed)}. Worker session: ${sessionFile}. If you need to check progress, skim the recent activity.`); } catch { /* reminder is best effort */ }
+				try { this.deps.sendReminder?.(`“${job.name}” has been running for ${formatElapsed(elapsed)}. Worker session: ${sessionFile}. If needed, skim recent activity for signs of progress, loops, or blockers.`); } catch { /* reminder is best effort */ }
 			}
 			this.scheduleReminder(job, sessionFile, Math.max(interval, Math.floor(elapsed / period) + 1));
 		}, Math.max(1, Math.min(remaining, 2_147_483_647)));
