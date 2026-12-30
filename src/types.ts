@@ -7,7 +7,7 @@ export type ContextMode = (typeof CONTEXT_MODES)[number];
 export const OUTCOMES = ["completed", "failed", "cancelled"] as const;
 export type Outcome = (typeof OUTCOMES)[number];
 
-export const ACTIVITY_PHASES = ["starting", "responding", "tool", "waiting", "stopping"] as const;
+export const ACTIVITY_PHASES = ["scheduled", "starting", "responding", "tool", "waiting", "stopping"] as const;
 export type ActivityPhase = (typeof ACTIVITY_PHASES)[number];
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";

@@ -56,15 +56,60 @@ class FakeAdapter implements WorkerAdapter {
 	autoCancel = true;
 	failLaunch = false;
 	unavailableModels = new Set<string>();
+	onLaunch?: () => void;
 	launch(spec: WorkerLaunchSpec, callbacks: WorkerCallbacks): WorkerHandle {
 		if (this.failLaunch) throw new Error("spawn exploded");
 		const handle = new FakeHandle(callbacks, spec, this.autoCancel);
 		this.handles.push(handle);
+		this.onLaunch?.();
 		if (this.unavailableModels.has(spec.modelId)) {
 			handle.failUnavailable(`Unknown provider "${spec.provider}"`);
 		}
 		return handle;
 	}
+}
+
+interface FakeLaunchTimer {
+	delayMs: number;
+	dueAtMs: number;
+	callback: () => void;
+	disposed: boolean;
+	fired: boolean;
+}
+
+function makeLaunchScheduler() {
+	const timers: FakeLaunchTimer[] = [];
+	let nowMs = 0;
+	const arm = (callback: () => void, delayMs: number): (() => void) => {
+		const timer: FakeLaunchTimer = { delayMs, dueAtMs: nowMs + delayMs, callback, disposed: false, fired: false };
+		timers.push(timer);
+		return () => {
+			timer.disposed = true;
+		};
+	};
+	const pending = () => timers.filter((timer) => !timer.disposed && !timer.fired);
+	const fireNext = () => {
+		const timer = pending()[0];
+		assert.ok(timer, "expected a pending launch timer");
+		timer.fired = true;
+		timer.callback();
+		return timer;
+	};
+	const advanceTo = (targetMs: number) => {
+		assert.ok(targetMs >= nowMs, "fake launch clock cannot move backwards");
+		nowMs = targetMs;
+		for (;;) {
+			const due = pending()
+				.filter((timer) => timer.dueAtMs <= nowMs)
+				.sort((a, b) => a.dueAtMs - b.dueAtMs || timers.indexOf(a) - timers.indexOf(b))[0];
+			if (!due) break;
+			due.fired = true;
+			due.callback();
+		}
+		return nowMs;
+	};
+	const advanceBy = (ms: number) => advanceTo(nowMs + ms);
+	return { timers, arm, pending, fireNext, advanceBy, advanceTo, now: () => nowMs };
 }
 
 interface Harness {
@@ -79,6 +124,8 @@ interface Harness {
 	loadoutCalls: Array<{ access: Access; capabilities: Capability[] }>;
 	setMono(ms: number): void;
 	snapshot(): DispatchSnapshot;
+	waitForHandles(count: number): Promise<void>;
+	waitForNotices(count: number): Promise<void>;
 	flush(): Promise<void>;
 }
 
@@ -98,6 +145,7 @@ async function makeHarness(options: {
 	settingsGate?: Promise<void>; autoCancel?: boolean; cleanupConfirmTimeoutMs?: number;
 	makeJobId?: () => string; failFork?: string; reminderMinutes?: number;
 	armReminder?: import("../src/supervisor.ts").SupervisorDeps["armReminder"];
+	armLaunch?: import("../src/supervisor.ts").SupervisorDeps["armLaunch"];
 	sendReminder?: (message: string) => void; inboxGate?: boolean; throwNudge?: boolean;
 	capabilities?: Catalog["capabilities"];
 } = {}): Promise<Harness> {
@@ -111,6 +159,25 @@ async function makeHarness(options: {
 	const warnings: string[] = [];
 	const widgetUpdates: Harness["widgetUpdates"] = [];
 	const loadoutCalls: Harness["loadoutCalls"] = [];
+	const noticeWaiters: Array<{ count: number; resolve: () => void }> = [];
+	const notifyNoticeWaiters = () => {
+		for (let i = noticeWaiters.length - 1; i >= 0; i--) {
+			if (notices.length >= noticeWaiters[i]!.count) {
+				noticeWaiters[i]!.resolve();
+				noticeWaiters.splice(i, 1);
+			}
+		}
+	};
+	const launchWaiters: Array<{ count: number; resolve: () => void }> = [];
+	const notifyLaunchWaiters = () => {
+		for (let i = launchWaiters.length - 1; i >= 0; i--) {
+			if (adapter.handles.length >= launchWaiters[i]!.count) {
+				launchWaiters[i]!.resolve();
+				launchWaiters.splice(i, 1);
+			}
+		}
+	};
+	adapter.onLaunch = notifyLaunchWaiters;
 	let jobCounter = 0;
 	const supervisor = new Supervisor({
 		inbox,
@@ -121,6 +188,7 @@ async function makeHarness(options: {
 		},
 		catalog: { models: new Map([["quick", { provider: "prim", id: "main", thinking: "high", description: "fixture" }]]), capabilities: options.capabilities ?? new Map(), longRunningReminderMinutes: options.reminderMinutes ?? 0 },
 		armReminder: options.armReminder,
+		armLaunch: options.armLaunch,
 		sendReminder: options.sendReminder,
 		resolveLoadout: async (...args) => {
 			loadoutCalls.push({ access: args[0], capabilities: [...args[1]] });
@@ -136,6 +204,7 @@ async function makeHarness(options: {
 				inboxAtNotice = "<missing>";
 			}
 			notices.push({ ...notice, inboxAtNotice });
+			notifyNoticeWaiters();
 		},
 		sendNudge: () => {
 			nudges.push(mono);
@@ -171,6 +240,18 @@ async function makeHarness(options: {
 			toolCallId: "call-1",
 			projectTrusted: true,
 		}),
+		waitForHandles: (count) => {
+			if (adapter.handles.length >= count) return Promise.resolve();
+			return new Promise((resolve) => {
+				launchWaiters.push({ count, resolve });
+			});
+		},
+		waitForNotices: (count) => {
+			if (notices.length >= count) return Promise.resolve();
+			return new Promise((resolve) => {
+				noticeWaiters.push({ count, resolve });
+			});
+		},
 		flush,
 	};
 }
@@ -189,8 +270,229 @@ function startOne(h: Harness, job: typeof startInput) {
 	return h.supervisor.start([job], h.snapshot()).jobs[0]!;
 }
 
+test("a single-job start launches immediately without a stagger timer", async () => {
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
+	try {
+		const started = startOne(h, startInput);
+		assert.deepEqual(started, { jobId: "job1", name: "Job", state: "running" });
+		assert.equal(scheduler.timers.length, 0);
+		await h.waitForHandles(1);
+		assert.equal(h.adapter.handles[0]?.spec.task, startInput.task);
+		const status = await h.supervisor.status();
+		assert.equal(status.active[0]?.activity.phase, "starting");
+		assert.deepEqual(status.capacity, { limit: 5, occupied: 1, available: 4 });
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("multi-job start reserves immediately and staggers later launches at 500 ms boundaries", async () => {
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
+	try {
+		const started = h.supervisor.start([
+			{ ...startInput, name: "Job 0", task: "task 0" },
+			{ ...startInput, name: "Job 1", task: "task 1" },
+			{ ...startInput, name: "Job 2", task: "task 2" },
+		], h.snapshot());
+		assert.deepEqual(started.jobs.map((job) => [job.jobId, job.name, job.state]), [
+			["job1", "Job 0", "running"],
+			["job2", "Job 1", "running"],
+			["job3", "Job 2", "running"],
+		]);
+		assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500, 1000]);
+		assert.equal(scheduler.pending().length, 2);
+		const initial = await h.supervisor.status();
+		assert.deepEqual(initial.capacity, { limit: 5, occupied: 3, available: 2 });
+		assert.deepEqual(initial.active.map((job) => job.activity.phase), ["starting", "scheduled", "scheduled"]);
+		assert.deepEqual(h.widgetUpdates.at(-1), [
+			"○ [quick] Job 0 · starting · 0s / 0s",
+			"○ [quick] Job 1 · scheduled · 0s / 0s",
+			"○ [quick] Job 2 · scheduled · 0s / 0s",
+		]);
+
+		await h.waitForHandles(1);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["task 0"]);
+
+		h.setMono(1499);
+		scheduler.advanceBy(499);
+		assert.equal(scheduler.now(), 499);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["task 0"], "no launch before 500 ms");
+
+		h.setMono(1500);
+		scheduler.advanceBy(1);
+		assert.equal(scheduler.now(), 500);
+		const afterFirst = await h.supervisor.status();
+		assert.deepEqual(afterFirst.active.map((job) => job.activity.phase), ["starting", "starting", "scheduled"]);
+		assert.deepEqual(h.widgetUpdates.at(-1), [
+			"○ [quick] Job 0 · starting · 0s / 0s",
+			"○ [quick] Job 1 · starting · 0s / 0s",
+			"○ [quick] Job 2 · scheduled · 0s / 0s",
+		]);
+		await h.waitForHandles(2);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["task 0", "task 1"]);
+
+		h.setMono(1999);
+		scheduler.advanceBy(499);
+		assert.equal(scheduler.now(), 999);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["task 0", "task 1"], "no launch before 1000 ms");
+
+		h.setMono(2000);
+		scheduler.advanceBy(1);
+		assert.equal(scheduler.now(), 1000);
+		const afterSecond = await h.supervisor.status();
+		assert.deepEqual(afterSecond.active.map((job) => job.activity.phase), ["starting", "starting", "starting"]);
+		await h.waitForHandles(3);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["task 0", "task 1", "task 2"]);
+		assert.equal(scheduler.pending().length, 0);
+
+		h.setMono(3000);
+		const thirdJob = (await h.supervisor.status()).active[2]!;
+		assert.equal(thirdJob.activity.elapsedSeconds, 1, "activity clock starts when this job launch starts");
+		assert.equal(thirdJob.elapsedSeconds, 2, "total elapsed remains admission-based");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("a five-job batch uses offsets through two seconds and launches in input order", async () => {
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
+	try {
+		const started = h.supervisor.start(
+			Array.from({ length: 5 }, (_, index) => ({ ...startInput, name: `Job ${index}`, task: `task ${index}` })),
+			h.snapshot(),
+		);
+		assert.equal(started.jobs.length, 5);
+		assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500, 1000, 1500, 2000]);
+		await h.waitForHandles(1);
+		for (let expected = 2; expected <= 5; expected++) {
+			scheduler.fireNext();
+			await h.waitForHandles(expected);
+		}
+		assert.deepEqual(
+			h.adapter.handles.map((handle) => handle.spec.task),
+			["task 0", "task 1", "task 2", "task 3", "task 4"],
+		);
+		assert.equal(scheduler.pending().length, 0);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("independent start batches restart their own 500 ms offsets", async () => {
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
+	try {
+		const first = h.supervisor.start([
+			{ ...startInput, name: "A0", task: "a0" },
+			{ ...startInput, name: "A1", task: "a1" },
+		], h.snapshot());
+		assert.deepEqual(first.jobs.map((job) => job.jobId), ["job1", "job2"]);
+		assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500]);
+		await h.waitForHandles(1);
+
+		const second = h.supervisor.start([
+			{ ...startInput, name: "B0", task: "b0" },
+			{ ...startInput, name: "B1", task: "b1" },
+		], h.snapshot());
+		assert.deepEqual(second.jobs.map((job) => job.jobId), ["job3", "job4"]);
+		assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500, 500]);
+		await h.waitForHandles(2);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["a0", "b0"]);
+
+		scheduler.fireNext();
+		await h.waitForHandles(3);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["a0", "b0", "a1"]);
+		scheduler.fireNext();
+		await h.waitForHandles(4);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["a0", "b0", "a1", "b1"]);
+		assert.deepEqual((await h.supervisor.status()).capacity, { limit: 5, occupied: 4, available: 1 });
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("cancelling a scheduled job clears its timer and settles without launching", async () => {
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
+	try {
+		const { jobs: [running, scheduled] } = h.supervisor.start([
+			{ ...startInput, name: "Running", task: "running task" },
+			{ ...startInput, name: "Scheduled", task: "scheduled task" },
+		], h.snapshot());
+		assert.ok(running && scheduled);
+		assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500]);
+		await h.waitForHandles(1);
+		const discardedCallback = scheduler.timers[0]!.callback;
+
+		const cancelled = await h.supervisor.cancel(scheduled.jobId);
+		assert.deepEqual(cancelled, { jobId: scheduled.jobId, name: "Scheduled", state: "cancelling" });
+		assert.equal(scheduler.timers[0]?.disposed, true, "cancel clears the pending launch timer");
+		assert.equal(scheduler.pending().length, 0);
+		await h.waitForNotices(1);
+
+		const result = await h.supervisor.result(scheduled.jobId);
+		assert.equal(result.outcome, "cancelled");
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["running task"]);
+		const status = await h.supervisor.status();
+		assert.deepEqual(status.active.map((job) => job.jobId), [running.jobId]);
+		assert.deepEqual(status.capacity, { limit: 5, occupied: 1, available: 4 });
+
+		scheduler.advanceBy(1000);
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["running task"]);
+		// The fake scheduler correctly skips disposed timers; invoking the
+		// captured callback directly separately proves the supervisor's guard.
+		discardedCallback();
+		await h.flush();
+		assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["running task"]);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+for (const mode of ["tree", "shutdown"] as const) {
+	test(`silent teardown (${mode}) settles deferred jobs without firing launch timers`, async () => {
+		const scheduler = makeLaunchScheduler();
+		const h = await makeHarness({ armLaunch: scheduler.arm });
+		try {
+			const jobs = h.supervisor.start([
+				{ ...startInput, name: "Running", task: "running task" },
+				{ ...startInput, name: "Later", task: "later task" },
+				{ ...startInput, name: "Last", task: "last task" },
+			], h.snapshot()).jobs;
+			assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500, 1000]);
+			await h.waitForHandles(1);
+
+			if (mode === "tree") await h.supervisor.handleSessionTree();
+			else await h.supervisor.shutdown();
+
+			scheduler.advanceBy(2000);
+			assert.deepEqual(scheduler.pending(), []);
+			assert.ok(scheduler.timers.every((timer) => timer.disposed));
+			assert.deepEqual(h.adapter.handles.map((handle) => handle.spec.task), ["running task"]);
+			for (const job of jobs) {
+				assert.equal((await h.supervisor.result(job.jobId)).outcome, "cancelled");
+			}
+			await h.flush();
+			assert.equal(h.notices.length, 0, "silent teardown sends no completion notices");
+			assert.deepEqual((await h.supervisor.status()).capacity, { limit: 5, occupied: 0, available: 5 });
+		} finally {
+			await h.supervisor.shutdown().catch(() => undefined);
+			await rm(h.dir, { recursive: true, force: true });
+		}
+	});
+}
+
 test("capacity is reserved synchronously: a sixth simultaneous start is at_capacity with no job", async () => {
-	const h = await makeHarness();
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
 	try {
 		const results: Array<{ ok: boolean; code?: string }> = [];
 		for (let i = 0; i < 7; i++) {
@@ -210,6 +512,7 @@ test("capacity is reserved synchronously: a sixth simultaneous start is at_capac
 		const status = await h.supervisor.status();
 		assert.deepEqual(status.capacity, { limit: 5, occupied: 5, available: 0 });
 		assert.equal(status.active.length, 5);
+		assert.equal(scheduler.timers.length, 0, "single-job starts never schedule a stagger timer");
 	} finally {
 		await h.supervisor.shutdown().catch(() => undefined);
 		await rm(h.dir, { recursive: true, force: true });
@@ -219,7 +522,8 @@ test("capacity is reserved synchronously: a sixth simultaneous start is at_capac
 test("batch admission does not reserve a prefix; successful admission reserves every slot synchronously", async (t) => {
 	let release!: () => void;
 	const settingsGate = new Promise<void>((resolve) => { release = resolve; });
-	const h = await makeHarness({ settingsGate });
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ settingsGate, armLaunch: scheduler.arm });
 	t.after(async () => { release(); await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); });
 	const jobs = Array.from({ length: 3 }, (_, i) => ({ ...startInput, name: `Job ${i}` }));
 	const start = (entries: typeof jobs) => h.supervisor.start(entries, h.snapshot());
@@ -227,20 +531,25 @@ test("batch admission does not reserve a prefix; successful admission reserves e
 	const updates = h.widgetUpdates.length;
 	assert.throws(() => start(jobs), { code: "at_capacity", message: /2 available/ });
 	assert.equal(h.widgetUpdates.length, updates);
+	assert.equal(scheduler.timers.length, 2, "only the admitted batch schedules later launches");
 	assert.equal((await h.supervisor.status()).capacity.occupied, 3);
 	const accepted = start(jobs.slice(1));
 	assert.deepEqual(accepted.jobs.map((j) => j.name), ["Job 1", "Job 2"]);
+	assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500, 1000, 500]);
 	assert.throws(() => start(jobs.slice(0, 1)), { code: "at_capacity" });
+	assert.equal(scheduler.timers.length, 3, "rejected starts do not schedule launches");
 	assert.equal((await h.supervisor.status()).capacity.occupied, 5);
 	assert.equal(h.adapter.handles.length, 0);
 	release();
-	await waitFor(() => h.adapter.handles.length === 5);
+	while (scheduler.pending().length > 0) scheduler.fireNext();
+	await h.waitForHandles(5);
 });
 
 test("batch ID collision retries locally; exhausted allocation leaves no partial admission", async (t) => {
 	for (const exhausted of [false, true]) {
 		const ids = ["first", "first", ...(exhausted ? [] : ["second"])];
-		const h = await makeHarness({ makeJobId: () => ids.shift() ?? "first" });
+		const scheduler = makeLaunchScheduler();
+		const h = await makeHarness({ makeJobId: () => ids.shift() ?? "first", armLaunch: scheduler.arm });
 		t.after(async () => { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); });
 		const start = () => h.supervisor.start([startInput, startInput], h.snapshot());
 		if (exhausted) {
@@ -250,25 +559,31 @@ test("batch ID collision retries locally; exhausted allocation leaves no partial
 			assert.equal(h.widgetUpdates.length, 0);
 			assert.equal(h.adapter.handles.length, 0);
 			assert.equal(h.notices.length, 0);
+			assert.equal(scheduler.timers.length, 0, "rejected batch schedules no stagger timers");
 		} else {
 			assert.deepEqual(start().jobs.map((job) => job.jobId), ["first", "second"]);
+			assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500]);
 		}
 	}
 });
 
 test("one accepted job's fork failure does not interrupt its sibling", async (t) => {
-	const h = await makeHarness({ failFork: "broken" });
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ failFork: "broken", armLaunch: scheduler.arm });
 	t.after(async () => { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); });
 	const { jobs: [broken, sibling] } = h.supervisor.start([{ ...startInput, name: "broken" }, startInput], h.snapshot());
 	assert.ok(broken && sibling);
 	assert.equal(broken.state, "running");
-	await waitFor(() => h.notices.some((n) => n.jobId === broken.jobId));
+	assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500]);
+	await h.waitForNotices(1);
+	assert.equal(h.adapter.handles.length, 0, "scheduled sibling waits for its launch boundary");
 	const failed = await h.supervisor.result(broken.jobId);
 	assert.equal(failed.outcome, "failed");
 	assert.match(failed.message, /fixture fork failed/);
-	await waitFor(() => h.adapter.handles.length === 1);
+	scheduler.fireNext();
+	await h.waitForHandles(1);
 	h.adapter.handles[0]!.complete("sibling finished");
-	await waitFor(() => h.notices.some((n) => n.jobId === sibling.jobId));
+	await h.waitForNotices(2);
 	assert.equal((await h.supervisor.result(sibling.jobId)).outcome, "completed");
 });
 
@@ -734,11 +1049,13 @@ test("inherited-name job ids are unknown; malformed inbox surfaces on cancel too
 
 
 test("unknown catalog names reject the whole batch without a slot or worker", async () => {
-	const h = await makeHarness();
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
 	try {
 		for (const entry of [{ ...startInput, model: "missing" }, { ...startInput, access: { enable: ["missing"] } }]) {
 			assert.throws(() => h.supervisor.start([startInput, entry], h.snapshot()), { code: "invalid_input" });
 		}
+		assert.equal(scheduler.timers.length, 0);
 		assert.equal((await h.supervisor.status()).capacity.occupied, 0);
 		assert.equal(h.adapter.handles.length, 0);
 	} finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
@@ -842,21 +1159,24 @@ test("completion nudge waits 30 seconds from queueing and fires once without ack
 });
 
 test("completion nudge batches overdue notices and lets a younger notice qualify later", async () => {
-	const h = await makeHarness();
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
 	try {
 		h.supervisor.start([
 			{ ...startInput, name: "A" },
 			{ ...startInput, name: "B" },
 			{ ...startInput, name: "C" },
 		], h.snapshot());
-		await waitFor(() => h.adapter.handles.length === 3, "worker launches");
+		assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500, 1000]);
+		while (scheduler.pending().length > 0) scheduler.fireNext();
+		await h.waitForHandles(3);
 		h.setMono(10_000);
 		h.adapter.handles[0]!.complete("a");
 		h.adapter.handles[1]!.complete("b");
-		await waitFor(() => h.notices.length === 2, "first two notices");
+		await h.waitForNotices(2);
 		h.setMono(25_000);
 		h.adapter.handles[2]!.complete("c");
-		await waitFor(() => h.notices.length === 3, "third notice");
+		await h.waitForNotices(3);
 
 		h.setMono(39_999);
 		h.supervisor.maybeNudgeCompletionNotices();
@@ -939,19 +1259,22 @@ test("completion held during Escape starts aging on first send and is not nudged
 });
 
 test("Escape resend preserves original queue age and nudged state", async () => {
-	const h = await makeHarness();
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
 	try {
 		h.supervisor.start([
 			{ ...startInput, name: "A" },
 			{ ...startInput, name: "B" },
 		], h.snapshot());
-		await waitFor(() => h.adapter.handles.length === 2, "worker launches");
+		assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500]);
+		scheduler.fireNext();
+		await h.waitForHandles(2);
 		h.setMono(10_000);
 		h.adapter.handles[0]!.complete("a");
-		await waitFor(() => h.notices.length === 1, "first notice");
+		await h.waitForNotices(1);
 		h.setMono(25_000);
 		h.adapter.handles[1]!.complete("b");
-		await waitFor(() => h.notices.length === 2, "second notice");
+		await h.waitForNotices(2);
 
 		h.setMono(40_000);
 		h.supervisor.maybeNudgeCompletionNotices();
@@ -1084,7 +1407,8 @@ test("supervisor selects capabilities once per job and context does not change p
   ["hooks", { description: "Hooks", packages: ["p2"], tools: [], loading: "inherit" }],
   ["always", { description: "Always", packages: ["p3"], tools: [], loading: "always" }],
  ]);
- const h = await makeHarness({ capabilities });
+ const scheduler = makeLaunchScheduler();
+ const h = await makeHarness({ capabilities, armLaunch: scheduler.arm });
  t.after(async () => { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); });
  const jobs = [
   { ...startInput, name: "fresh", context: "fresh" as const, access: { enable: ["legacy"] } as const },
@@ -1092,7 +1416,9 @@ test("supervisor selects capabilities once per job and context does not change p
   { ...startInput, name: "inherited", access: "inherit" as const },
  ];
  h.supervisor.start(jobs, h.snapshot());
- await waitFor(() => h.loadoutCalls.length === 3, "all loadout calls");
+ assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500, 1000]);
+ while (scheduler.pending().length > 0) scheduler.fireNext();
+ assert.equal(h.loadoutCalls.length, 3, "all loadout calls run on their scheduled boundaries");
  assert.deepEqual(h.loadoutCalls.map((call) => call.capabilities.map((capability) => capability.description)), [
   ["Legacy", "Always"],
   ["Legacy", "Always"],
@@ -1105,20 +1431,24 @@ test("a capability package failure fails only its own job in a mixed batch", asy
  const capabilities: Catalog["capabilities"] = new Map([
   ["legacy", { description: "Legacy", packages: ["git:missing-profile/not-installed"], tools: ["lookup"] }],
  ]);
- const h = await makeHarness({ capabilities });
+ const scheduler = makeLaunchScheduler();
+ const h = await makeHarness({ capabilities, armLaunch: scheduler.arm });
  t.after(async () => { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); });
  const { jobs: [broken, sibling] } = h.supervisor.start([
   { ...startInput, name: "broken", access: { enable: ["legacy"] } },
   { ...startInput, name: "sibling" },
  ], h.snapshot());
  assert.ok(broken && sibling);
- await waitFor(() => h.adapter.handles.length === 1, "sibling worker launch");
- await waitFor(() => h.notices.some((notice) => notice.jobId === broken.jobId), "broken job notice");
+ assert.deepEqual(scheduler.timers.map((timer) => timer.delayMs), [500]);
+ await h.waitForNotices(1);
+ assert.equal(h.adapter.handles.length, 0, "sibling remains scheduled until its timer fires");
  const failed = await h.supervisor.result(broken.jobId);
  assert.equal(failed.outcome, "failed");
  assert.match(failed.message, /git:missing-profile\/not-installed/);
+ scheduler.fireNext();
+ await h.waitForHandles(1);
  assert.equal(h.adapter.handles[0]?.spec.task, startInput.task);
  h.adapter.handles[0]!.complete("sibling done");
- await waitFor(() => h.notices.some((notice) => notice.jobId === sibling.jobId), "sibling notice");
+ await h.waitForNotices(2);
  assert.equal((await h.supervisor.result(sibling.jobId)).outcome, "completed");
 });

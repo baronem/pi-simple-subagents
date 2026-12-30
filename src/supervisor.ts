@@ -41,6 +41,7 @@ export interface SupervisorDeps {
 	sendNudge: () => void;
 	sendReminder?: (message: string) => void;
 	armReminder?: (callback: () => void, delayMs: number) => () => void;
+	armLaunch?: (callback: () => void, delayMs: number) => () => void;
 	onStatusChange: (rows: string[] | undefined) => void;
 	/** Optional styling applied to finished rows while their completion notices are pending. */
 	styleFinishedRow?: (row: string) => string;
@@ -75,6 +76,7 @@ interface Job {
 	inherited: boolean;
 	finishedRuntime?: string;
 	stopReminder?: () => void;
+	stopLaunch?: () => void;
 	crashRuntime?: string;
 	context: ContextMode;
 	state: "running" | "cancelling";
@@ -103,6 +105,7 @@ export interface StatusPayload {
 
 const TOOL_REVEAL_DELAY_MS = 250;
 const COMPLETION_NUDGE_DELAY_MS = 30_000;
+const LAUNCH_STAGGER_MS = 500;
 
 interface PendingCompletion {
 	notice: CompletionNotice;
@@ -167,7 +170,7 @@ export type StartResult = { jobs: Array<{ jobId: string; name: string; state: "r
  * generation invalidation. A `cancelling` job still occupies its slot.
  */
 export class Supervisor {
-	private readonly deps: SupervisorDeps & Required<Pick<SupervisorDeps, "resolveLoadout" | "nowWall" | "nowMono" | "makeJobId" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">>;
+	private readonly deps: SupervisorDeps & Required<Pick<SupervisorDeps, "resolveLoadout" | "nowWall" | "nowMono" | "makeJobId" | "armLaunch" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">>;
 	private readonly finishedRows = new Map<string, Job>();
 	private readonly saving = new Map<string, Job>();
 	private readonly pending = new Map<string, PendingCompletion>();
@@ -237,6 +240,11 @@ export class Supervisor {
 			nowWall: deps.nowWall ?? (() => new Date()),
 			nowMono: deps.nowMono ?? (() => performance.now()),
 			makeJobId: deps.makeJobId ?? (() => randomBytes(6).toString("hex")),
+			armLaunch: deps.armLaunch ?? ((callback, delayMs) => {
+				const timer = setTimeout(callback, delayMs);
+				timer.unref?.();
+				return () => clearTimeout(timer);
+			}),
 			widgetIntervalMs: deps.widgetIntervalMs ?? 1000,
 			cleanupConfirmTimeoutMs: deps.cleanupConfirmTimeoutMs ?? 8000,
 		};
@@ -264,22 +272,49 @@ export class Supervisor {
 			throw new ToolError("at_capacity", `Requested ${entries.length} worker slots; ${available} available.`);
 		}
 		const preparedIds = new Set<string>();
-		const prepared = entries.map((entry) => {
+		const prepared = entries.map((entry, index) => {
 			const model = this.deps.catalog.models.get(entry.model);
 			if (!model) throw new ToolError("invalid_input", `Unknown model alias: ${entry.model}.`);
 			const capabilities = selectCapabilities(entry.access, this.deps.catalog);
 			const jobId = this.newJobId(preparedIds);
 			preparedIds.add(jobId);
-			return { entry, model, capabilities, job: this.prepareJob(entry, jobId) };
+			return { entry, model, capabilities, job: this.prepareJob(entry, jobId, index === 0 ? "starting" : "scheduled") };
 		});
 		const jobs = prepared.map(({ job: { jobId, name } }) => ({ jobId, name, state: "running" as const }));
 		for (const { job } of prepared) this.active.set(job.jobId, job);
 		this.refreshWidget();
-		for (const { job, entry, model, capabilities } of prepared) void this.launch(job, entry, snapshot, model, capabilities);
+		for (const [index, { job, entry, model, capabilities }] of prepared.entries()) {
+			if (index === 0) {
+				void this.launch(job, entry, snapshot, model, capabilities);
+			} else {
+				this.scheduleLaunch(job, index * LAUNCH_STAGGER_MS, () => this.launch(job, entry, snapshot, model, capabilities));
+			}
+		}
 		return { jobs };
 	}
 
-	private prepareJob(input: StartJobInput, jobId: string): Job {
+	private scheduleLaunch(job: Job, delayMs: number, launch: () => Promise<void>): void {
+		const stop = this.deps.armLaunch(() => {
+			job.stopLaunch = undefined;
+			if (job.finished || job.cancelRequested || this.disposed || job.generation !== this.generation) return;
+			if (job.activity.phase !== "scheduled") return;
+			this.setActivity(job, { phase: "starting" }, true);
+			void launch();
+		}, delayMs);
+		if (job.finished || job.cancelRequested || this.disposed || job.generation !== this.generation || job.activity.phase !== "scheduled") {
+			stop();
+			return;
+		}
+		job.stopLaunch = stop;
+	}
+
+	private disarmLaunch(job: Job): void {
+		const stop = job.stopLaunch;
+		job.stopLaunch = undefined;
+		stop?.();
+	}
+
+	private prepareJob(input: StartJobInput, jobId: string, phase: ActivityPhase = "starting"): Job {
 		const nowMono = this.deps.nowMono();
 		let resolveTerminal!: () => void;
 		const terminalPromise = new Promise<void>((resolve) => {
@@ -295,7 +330,7 @@ export class Supervisor {
 			startedAt: this.deps.nowWall().toISOString(),
 			startedMono: nowMono,
 			activity: {
-				phase: "starting",
+				phase,
 				startedAt: this.deps.nowWall().toISOString(),
 				startedMono: nowMono,
 			},
@@ -411,6 +446,7 @@ export class Supervisor {
 		if (job.finished) return;
 		job.finished = true;
 		job.stopReminder?.();
+		this.disarmLaunch(job);
 		this.cancelToolReveal(job);
 		if (job.crashPublication) {
 			// `done` now confirms cleanup. Do not write or announce a second result.
@@ -605,12 +641,16 @@ export class Supervisor {
 			if (job.state === "cancelling") {
 				return { jobId, name: job.name, state: "cancelling" };
 			}
+			const wasScheduled = job.activity.phase === "scheduled";
 			job.state = "cancelling";
 			job.cancelRequested = true;
 			job.stopReminder?.();
+			this.disarmLaunch(job);
 			this.setActivity(job, { phase: "stopping" }, true);
 			this.refreshWidget();
-			if (job.handle) {
+			if (wasScheduled && !job.handle && !job.finished) {
+				void this.finish(job, { kind: "cancelled", message: CANCELLED_MESSAGE });
+			} else if (job.handle) {
 				void job.handle.cancel().then(
 					() => undefined,
 					() => undefined,
@@ -649,11 +689,16 @@ export class Supervisor {
 		}
 		const jobs = [...new Set([...this.active.values(), ...this.saving.values()])];
 		for (const job of jobs) {
+			const wasScheduled = job.activity.phase === "scheduled";
 			job.silentCancel = true;
 			job.stopReminder?.();
+			this.disarmLaunch(job);
 			job.cancelRequested = true;
 			job.state = "cancelling";
 			this.setActivity(job, { phase: "stopping" }, true);
+			if (wasScheduled && !job.handle && !job.finished) {
+				void this.finish(job, { kind: "cancelled", message: CANCELLED_MESSAGE });
+			}
 		}
 		await Promise.all(
 			jobs.map(async (job) => {

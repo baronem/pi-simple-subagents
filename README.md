@@ -107,13 +107,13 @@ File grants use Picomatch. Use `package.json` for one file or `src/**` for every
 | `result` | `jobId` | Saved outcome and answer; marks the result read |
 | `cancel` | `jobId` | Requests cancellation; the slot stays occupied until the worker stops |
 
-At most five workers can occupy slots, including those cancelling. Admission is all-or-nothing with no queue; after admission, a startup failure affects only its own job. Batch independent work and avoid overlapping edits. After starting jobs, the orchestrator can end its turn; completion notices will wake it.
+At most five workers can occupy slots, including those cancelling. Admission is all-or-nothing with no queue; after admission, a startup failure affects only its own job. An admitted batch reserves all its slots immediately and returns the accepted IDs in the same `start` payload. Within that batch, the first worker launches immediately and subsequent launches are scheduled 500 ms apart; this spacing applies only within the batch, not across calls, and does not throttle provider requests. A scheduled job still occupies its slot, remains cancellable, and its admission-based elapsed time includes the wait. Batch independent work and avoid overlapping edits. After starting jobs, the orchestrator can end its turn; completion notices will wake it.
 
 Wait for the completion notice before calling `result`. Do not poll for completion or read the inbox directly. Notices contain the outcome and runtime, not the answer. They use Pi's normal follow-up queue and can wake an idle orchestrator. Escape interrupts the current orchestrator run, not its workers. A completion notice dropped by Escape can be sent again; a delivered notice is not replayed. The inbox persists independently of notices and reloads.
 
 Pi drains the follow-up queue when the orchestrator would otherwise stop, so continued tool use can delay a notice even after its result is saved. Once a notice has waited at least 30 seconds, the extension can send a one-time steering nudge at a tool-turn boundary. The nudge is a hint, not a delivery deadline. The actual notice stays on the follow-up queue.
 
-The widget starts with `○` for explicit access or `●` for inherited access, followed by the model alias, job name, current activity, and elapsed times. A finished row holds its final runtime until the notice appears and does not consume a slot.
+The widget starts with `○` for explicit access or `●` for inherited access, followed by the model alias, job name, current activity, and elapsed times. Before a spaced launch begins, the job's activity phase is `scheduled` in both `status` and the widget; it then becomes `starting`. A finished row holds its final runtime until the notice appears and does not consume a slot.
 
 Long-running workers get visible steering reminders every 10 minutes by default. Each includes elapsed time and the worker’s session path. A reminder can wake an idle orchestrator or reach a busy one after its current tool batch. These are not timeouts. Set `longRunningReminderMinutes` to change the interval, or `0` to disable reminders.
 
