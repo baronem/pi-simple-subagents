@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { resolveLoadout } from "../src/worker-loadout.ts";
 import { InboxStore } from "../src/inbox.ts";
-import { Supervisor, formatStatusWidget, selectCapabilities, type DispatchSnapshot } from "../src/supervisor.ts";
+import { formatStatusWidget } from "../src/status-widget.ts";
+import { Supervisor, selectCapabilities, type DispatchSnapshot } from "../src/supervisor.ts";
 import { CANCELLED_MESSAGE, type WorkerAdapter, type WorkerCallbacks, type WorkerHandle, type WorkerLaunchSpec, type WorkerOutcome } from "../src/worker.ts";
 import { ToolError, type Access, type Outcome } from "../src/types.ts";
 import type { Capability, Catalog } from "../src/settings.ts";
@@ -143,7 +144,7 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, label = "con
 
 async function makeHarness(options: {
 	settingsGate?: Promise<void>; autoCancel?: boolean; cleanupConfirmTimeoutMs?: number;
-	makeJobId?: () => string; failFork?: string; reminderMinutes?: number;
+	makeJobId?: () => string; failFork?: string; reminderMinutes?: number; maxActiveWorkers?: number;
 	armReminder?: import("../src/supervisor.ts").SupervisorDeps["armReminder"];
 	armLaunch?: import("../src/supervisor.ts").SupervisorDeps["armLaunch"];
 	sendReminder?: (message: string) => void; inboxGate?: boolean; throwNudge?: boolean;
@@ -186,7 +187,7 @@ async function makeHarness(options: {
 			if (name === options.failFork) throw new Error("fixture fork failed");
 			return { sessionFile: join(dir, "worker.jsonl"), sessionId: "worker-session" };
 		},
-		catalog: { models: new Map([["quick", { provider: "prim", id: "main", thinking: "high", description: "fixture" }]]), capabilities: options.capabilities ?? new Map(), longRunningReminderMinutes: options.reminderMinutes ?? 0 },
+		catalog: { models: new Map([["quick", { provider: "prim", id: "main", thinking: "high", description: "fixture" }]]), capabilities: options.capabilities ?? new Map(), longRunningReminderMinutes: options.reminderMinutes ?? 0, maxActiveWorkers: options.maxActiveWorkers ?? 5 },
 		armReminder: options.armReminder,
 		armLaunch: options.armLaunch,
 		sendReminder: options.sendReminder,
@@ -626,8 +627,8 @@ test("status activity, result_not_ready, idempotent cancel, terminal cancel, re-
 
 		handle.cancelFinish();
 		await waitFor(async () => (await h.supervisor.status()).capacity.occupied === 0, "slot freed");
-		assert.deepEqual(h.widgetUpdates.at(-1), ["○ [quick] Job · finished · 13s total"]);
 		await waitFor(() => h.notices.some((notice) => notice.jobId === started.jobId));
+		assert.deepEqual(h.widgetUpdates.at(-1), ["○ [quick] Job · finished · 13s total"]);
 		h.supervisor.acknowledge(started.jobId);
 		assert.equal(h.widgetUpdates.at(-1), undefined, "acknowledgement clears the widget");
 		const result = await h.supervisor.result(started.jobId);
@@ -683,6 +684,8 @@ test("a crash result is readable at capacity and confirmed cleanup only releases
 		const saved = JSON.parse(notice!.inboxAtNotice)[crashed.jobId];
 		assert.equal(saved.message, message);
 		assert.equal(saved.read, false);
+		assert.ok(h.widgetUpdates.at(-1)?.some((row) => row.includes("Crashed · stopping")), "crashed job remains represented by its active row");
+		assert.ok(!h.widgetUpdates.at(-1)?.some((row) => row.includes("Crashed · finished")), "active crashed job is not duplicated in the completion section");
 
 		handle.activity("responding"); // Buffered activity must not hide cleanup.
 		const status = await h.supervisor.status();
@@ -709,6 +712,9 @@ test("a crash result is readable at capacity and confirmed cleanup only releases
 		assert.deepEqual(await h.supervisor.result(crashed.jobId), result);
 		assert.equal((await h.supervisor.cancel(crashed.jobId)).state, "failed");
 		assert.equal(h.notices.length, 1);
+		assert.ok(h.widgetUpdates.at(-1)?.some((row) => row.includes("Crashed · finished · 0s total")), "releasing the crash slot exposes its still-pending notice");
+		h.supervisor.acknowledge(crashed.jobId);
+		assert.ok(!h.widgetUpdates.at(-1)?.some((row) => row.includes("Crashed · finished")));
 	} finally {
 		await h.supervisor.shutdown();
 		await rm(h.dir, { recursive: true, force: true });
@@ -794,6 +800,7 @@ test("gated inbox publication during session switch persists once and sends no s
 		assert.equal(durable[started.jobId]?.outcome, "completed");
 		assert.equal(durable[started.jobId]?.read, false);
 		assert.equal(h.notices.length, 0);
+		assert.equal(h.widgetUpdates.at(-1), undefined, "pending completion row waits until publication returns");
 
 		const switching = h.supervisor.handleSessionTree();
 		await h.flush();
@@ -928,6 +935,7 @@ test("widget hides brief tools, reveals sustained tools, and resets the thinking
 
 		handle.activity("tool", "write");
 		await h.supervisor.cancel(jobId);
+		await h.waitForNotices(1);
 		row("finished · 5s total");
 		await h.supervisor.shutdown();
 		assert.equal(h.widgetUpdates.at(-1), undefined);
@@ -941,7 +949,7 @@ test("widget hides brief tools, reveals sustained tools, and resets the thinking
 	}
 });
 
-test("widget formats one row per job in order, with activity and total elapsed", () => {
+test("widget formats active rows with activity and total elapsed in admission order", () => {
 	const fortyChars = "a".repeat(39) + "😀";
 	const rows = formatStatusWidget(
 		[
@@ -949,21 +957,22 @@ test("widget formats one row per job in order, with activity and total elapsed",
 				model: "edit", inherited: false,
 				name: "Fix crash worker result",
 				startedMono: 1000,
-				activity: { phase: "responding", startedAt: "", startedMono: 101000 },
+				activity: { phase: "responding", startedMono: 101000 },
 			},
 			{
 				model: "scout", inherited: false,
 				name: fortyChars,
 				startedMono: 90000,
-				activity: { phase: "tool", tool: "grep", startedAt: "", startedMono: 96000 },
+				activity: { phase: "tool", tool: "grep", startedMono: 96000 },
 			},
 			{
 				model: "full", inherited: true,
 				name: fortyChars + "b",
 				startedMono: 101000,
-				activity: { phase: "waiting", startedAt: "", startedMono: 104000 },
+				activity: { phase: "waiting", startedMono: 104000 },
 			},
 		],
+		[],
 		104900,
 	);
 	assert.deepEqual(rows, [
@@ -971,34 +980,200 @@ test("widget formats one row per job in order, with activity and total elapsed",
 		`○ [scout] ${fortyChars} · grep · 8s / 14s`,
 		`● [full] ${"a".repeat(35)}… · waiting · 0s / 3s`,
 	]);
-	assert.equal(formatStatusWidget([], 104900), undefined);
+	assert.equal(formatStatusWidget([], [], 104900), undefined);
 });
 
-test("widget styling hook colors only finished rows and leaves plain formatting unchanged", () => {
-	const jobs = [
-		{
-			model: "edit", inherited: false,
-			name: "Active",
-			startedMono: 1000,
-			activity: { phase: "responding" as const, startedAt: "", startedMono: 101000 },
-		},
-		{
-			model: "scout", inherited: false,
-			name: "Done",
-			startedMono: 1000,
-			finishedRuntime: "5s",
-			activity: { phase: "responding" as const, startedAt: "", startedMono: 1000 },
-		},
+test("widget caps active rows, summarizes overflow, and orders pending completions independently", () => {
+	const active = (count: number) => Array.from({ length: count }, (_, index) => ({
+		model: index % 2 ? "quick" : "deep",
+		inherited: index % 2 === 1,
+		name: `Active ${index + 1}`,
+		startedMono: 1000 + index * 1000,
+		activity: { phase: "responding" as const, startedMono: 104000 },
+	}));
+	const pending = (count: number) => Array.from({ length: count }, (_, index) => ({
+		model: "quick", inherited: index % 2 === 1,
+		name: `Done ${index + 1}`,
+		runtime: `${index + 1}s`,
+	}));
+
+	assert.deepEqual(formatStatusWidget(active(5), [], 104900), [
+		"○ [deep] Active 1 · thinking · 0s / 1m43s",
+		"● [quick] Active 2 · thinking · 0s / 1m42s",
+		"○ [deep] Active 3 · thinking · 0s / 1m41s",
+		"● [quick] Active 4 · thinking · 0s / 1m40s",
+		"○ [deep] Active 5 · thinking · 0s / 1m39s",
+	]);
+	assert.deepEqual(formatStatusWidget(active(6), pending(1), 104900), [
+		"○ [deep] Active 1 · thinking · 0s / 1m43s",
+		"● [quick] Active 2 · thinking · 0s / 1m42s",
+		"○ [deep] Active 3 · thinking · 0s / 1m41s",
+		"● [quick] Active 4 · thinking · 0s / 1m40s",
+		"↳ 2 more active (4/6 shown)",
+		"○ [quick] Done 1 · finished · 1s total",
+	]);
+	const many = formatStatusWidget(active(20), pending(4), 104900);
+	assert.equal(many?.length, 6);
+	assert.deepEqual(many?.slice(0, 4), [
+		"○ [deep] Active 1 · thinking · 0s / 1m43s",
+		"● [quick] Active 2 · thinking · 0s / 1m42s",
+		"○ [deep] Active 3 · thinking · 0s / 1m41s",
+		"● [quick] Active 4 · thinking · 0s / 1m40s",
+	]);
+	assert.deepEqual(many?.slice(4), ["↳ 16 more active (4/20 shown)", "↳ 4 finished · notices pending"]);
+	assert.deepEqual(formatStatusWidget([], pending(3), 104900), ["↳ 3 finished · notices pending"]);
+});
+
+test("widget styling hook colors only completion rows and leaves plain formatting unchanged", () => {
+	const active = [{
+		model: "edit", inherited: false,
+		name: "Active",
+		startedMono: 1000,
+		activity: { phase: "responding" as const, startedMono: 101000 },
+	}];
+	const one = [{ model: "scout", inherited: false, name: "Done", runtime: "5s" }];
+	const many = [
+		{ model: "scout", inherited: false, name: "Done", runtime: "5s" },
+		{ model: "edit", inherited: true, name: "Also done", runtime: "6s" },
 	];
 	const styleFinishedRow = (row: string) => `\x1b[38;2;80;87;91m${row}\x1b[39m`;
-	assert.deepEqual(formatStatusWidget(jobs, 104900), [
+	assert.deepEqual(formatStatusWidget(active, one, 104900), [
 		"○ [edit] Active · thinking · 3s / 1m43s",
 		"○ [scout] Done · finished · 5s total",
 	]);
-	assert.deepEqual(formatStatusWidget(jobs, 104900, styleFinishedRow), [
+	assert.deepEqual(formatStatusWidget(active, one, 104900, styleFinishedRow), [
 		"○ [edit] Active · thinking · 3s / 1m43s",
 		"\x1b[38;2;80;87;91m○ [scout] Done · finished · 5s total\x1b[39m",
 	]);
+	assert.deepEqual(formatStatusWidget(active, many, 104900, styleFinishedRow), [
+		"○ [edit] Active · thinking · 3s / 1m43s",
+		"\x1b[38;2;80;87;91m↳ 2 finished · notices pending\x1b[39m",
+	]);
+});
+
+test("widget sanitizes control characters in job, model, activity, and pending labels", () => {
+	assert.deepEqual(formatStatusWidget(
+		[{
+			model: "quick\u001b[31m", inherited: false,
+			name: "Line one\nLine two\r\tTail",
+			startedMono: 1000,
+			activity: { phase: "tool", tool: "bash\nrm\u0007", startedMono: 1000 },
+		}],
+		[{ model: "scout\u009b31m", inherited: true, name: "Done\r\nNext", runtime: "5s\n" }],
+		1000,
+	), [
+		"○ [quick [31m] Line one Line two  Tail · bash rm  · 0s / 0s",
+		"● [scout 31m] Done  Next · finished · 5s  total",
+	]);
+});
+
+test("configured capacity admits a full batch at 10 and 20 workers and rejects only over-limit starts", async () => {
+	for (const limit of [10, 20]) {
+		const scheduler = makeLaunchScheduler();
+		const h = await makeHarness({ maxActiveWorkers: limit, armLaunch: scheduler.arm });
+		try {
+			const entries = Array.from({ length: limit }, (_, index) => ({ ...startInput, name: `Job ${index}` }));
+			const started = h.supervisor.start(entries, h.snapshot());
+			assert.equal(started.jobs.length, limit);
+			assert.equal(scheduler.timers.length, limit - 1);
+			await h.waitForHandles(1);
+			assert.deepEqual((await h.supervisor.status()).capacity, { limit, occupied: limit, available: 0 });
+			assert.throws(() => h.supervisor.start([{ ...startInput, name: "Overflow" }], h.snapshot()), {
+				code: "at_capacity",
+				message: /0 available/,
+			});
+			assert.equal(scheduler.timers.length, limit - 1, "a rejected start schedules no launch");
+		} finally {
+			await h.supervisor.shutdown().catch(() => undefined);
+			await rm(h.dir, { recursive: true, force: true });
+		}
+	}
+});
+
+test("widget active overflow uses admission order and recomputes at the 6-to-5 boundary", async () => {
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ maxActiveWorkers: 6, armLaunch: scheduler.arm });
+	try {
+		const started = h.supervisor.start(
+			Array.from({ length: 6 }, (_, index) => ({ ...startInput, name: `Job ${index}` })),
+			h.snapshot(),
+		);
+		assert.deepEqual(h.widgetUpdates.at(-1), [
+			"○ [quick] Job 0 · starting · 0s / 0s",
+			"○ [quick] Job 1 · scheduled · 0s / 0s",
+			"○ [quick] Job 2 · scheduled · 0s / 0s",
+			"○ [quick] Job 3 · scheduled · 0s / 0s",
+			"↳ 2 more active (4/6 shown)",
+		]);
+		while (scheduler.pending().length > 0) scheduler.fireNext();
+		await h.waitForHandles(6);
+		h.adapter.handles[2]!.activity("responding");
+		assert.equal(h.widgetUpdates.at(-1)?.[2], "○ [quick] Job 2 · thinking · 0s / 0s", "activity updates keep admission order");
+		assert.equal(h.widgetUpdates.at(-1)?.[4], "↳ 2 more active (4/6 shown)");
+
+		h.adapter.handles[5]!.complete("hidden job done");
+		await h.waitForNotices(1);
+		assert.deepEqual(h.widgetUpdates.at(-1), [
+			"○ [quick] Job 0 · starting · 0s / 0s",
+			"○ [quick] Job 1 · starting · 0s / 0s",
+			"○ [quick] Job 2 · thinking · 0s / 0s",
+			"○ [quick] Job 3 · starting · 0s / 0s",
+			"○ [quick] Job 4 · starting · 0s / 0s",
+			"○ [quick] Job 5 · finished · 0s total",
+		]);
+		h.supervisor.acknowledge(started.jobs[5]!.jobId);
+		assert.deepEqual(h.widgetUpdates.at(-1), [
+			"○ [quick] Job 0 · starting · 0s / 0s",
+			"○ [quick] Job 1 · starting · 0s / 0s",
+			"○ [quick] Job 2 · thinking · 0s / 0s",
+			"○ [quick] Job 3 · starting · 0s / 0s",
+			"○ [quick] Job 4 · starting · 0s / 0s",
+		], "five remaining active workers fit without a summary");
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
+});
+
+test("widget completion summary transitions on acknowledgement and result reads do not dismiss it", async () => {
+	const scheduler = makeLaunchScheduler();
+	const h = await makeHarness({ armLaunch: scheduler.arm });
+	try {
+		const { jobs: [first, second, third] } = h.supervisor.start([
+			{ ...startInput, name: "First" },
+			{ ...startInput, name: "Second" },
+			{ ...startInput, name: "Third" },
+		], h.snapshot());
+		assert.ok(first && second && third);
+		while (scheduler.pending().length > 0) scheduler.fireNext();
+		await h.waitForHandles(3);
+		const secondRow = "○ [quick] Second · starting · 0s / 0s";
+		const thirdRow = "○ [quick] Third · starting · 0s / 0s";
+
+		h.adapter.handles[0]!.complete("answer one");
+		await h.waitForNotices(1);
+		assert.deepEqual(h.widgetUpdates.at(-1), [secondRow, thirdRow, "○ [quick] First · finished · 0s total"]);
+
+		h.adapter.handles[1]!.complete("answer two");
+		await h.waitForNotices(2);
+		assert.deepEqual(h.widgetUpdates.at(-1), [thirdRow, "↳ 2 finished · notices pending"]);
+
+		h.supervisor.acknowledge(first.jobId);
+		assert.deepEqual(h.widgetUpdates.at(-1), [thirdRow, "○ [quick] Second · finished · 0s total"]);
+		await h.supervisor.result(second.jobId);
+		assert.deepEqual(h.widgetUpdates.at(-1), [thirdRow, "○ [quick] Second · finished · 0s total"], "reading the answer does not acknowledge the notice");
+
+		h.supervisor.acknowledge(second.jobId);
+		assert.deepEqual(h.widgetUpdates.at(-1), [thirdRow]);
+		h.adapter.handles[2]!.complete("answer three");
+		await h.waitForNotices(3);
+		assert.deepEqual(h.widgetUpdates.at(-1), ["○ [quick] Third · finished · 0s total"]);
+		h.supervisor.acknowledge(third.jobId);
+		assert.equal(h.widgetUpdates.at(-1), undefined);
+	} finally {
+		await h.supervisor.shutdown().catch(() => undefined);
+		await rm(h.dir, { recursive: true, force: true });
+	}
 });
 
 test("unconfirmed cleanup keeps the slot occupied and sends no notice until confirmed", async () => {
@@ -1389,7 +1564,7 @@ test("capability loading table selects automatic and explicit names in order", (
   ["inherit-hooks", { description: "Inherited hooks", packages: ["p2"], tools: [], loading: "inherit" }],
   ["always-hooks", { description: "Always hooks", packages: ["p3"], tools: [], loading: "always" }],
  ]);
- const catalog: Catalog = { models: new Map(), capabilities, longRunningReminderMinutes: 0 };
+ const catalog: Catalog = { models: new Map(), capabilities, longRunningReminderMinutes: 0, maxActiveWorkers: 5 };
  const names = (access: Access) => selectCapabilities(access, catalog).map((capability) => capability.description);
  assert.deepEqual(names({}), ["Always hooks"]);
  assert.deepEqual(names({ enable: ["legacy"] }), ["Legacy", "Always hooks"]);

@@ -37,7 +37,10 @@ async function renderers() {
 	try {
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		await mkdir(join(agentDir, "pi-simple-subagents"));
-		await writeFile(join(agentDir, "pi-simple-subagents", "settings.json"), JSON.stringify({ models: { quick: { model: "fixture/model", thinking: "off", description: "Fixture" } } }));
+		await writeFile(join(agentDir, "pi-simple-subagents", "settings.json"), JSON.stringify({
+			maxActiveWorkers: 5,
+			models: { quick: { model: "fixture/model", thinking: "off", description: "Fixture" } },
+		}));
 		await start();
 	} finally {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -87,6 +90,8 @@ test("subagent result expansion shows full start, cancel, and status payloads", 
 	assert.equal(result(startContent, true), `${JSON.stringify(batch, null, 2)}\n${guidance}`);
 	assert.equal(result(JSON.stringify(cancel), false), "✓ worker (job) cancelling");
 	assert.equal(result(JSON.stringify(status), false), "workers 1/5 active, 1 unread");
+	assert.equal(result(JSON.stringify({ ...status, capacity: { limit: 20, occupied: 15, available: 5 } }), false), "workers 15/20 active, 1 unread");
+	assert.equal(result(JSON.stringify({ ...status, capacity: {} }), false), "workers 1 active, 1 unread");
 	for (const payload of [cancel, status]) {
 		assert.deepEqual(JSON.parse(result(JSON.stringify(payload), true)), payload);
 	}

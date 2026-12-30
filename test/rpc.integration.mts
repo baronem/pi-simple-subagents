@@ -68,7 +68,7 @@ let interrupted: string | undefined;
 
 class Scenario {
 	readonly started = performance.now();
-	readonly deadline = this.started + deadlineMs;
+	deadline = this.started + deadlineMs;
 	readonly token = randomUUID();
 	readonly home: string;
 	readonly agent: string;
@@ -88,7 +88,7 @@ class Scenario {
 		this.launchFile = join(root, "launches.jsonl");
 	}
 
-	async configure(options: { packages?: unknown[]; capabilities?: Record<string, unknown>; workerModel?: typeof selected } = {}) {
+	async configure(options: { packages?: unknown[]; capabilities?: Record<string, unknown>; workerModel?: typeof selected; maxActiveWorkers?: number } = {}) {
 		this.provider = await startFixtureProvider({ scenario: this.name });
 		await Promise.all([this.home, this.sessions, this.cwd, join(this.agent, "pi-simple-subagents")]
 			.map((path) => mkdir(path, { recursive: true })));
@@ -105,6 +105,7 @@ class Scenario {
 			writeFile(join(this.agent, "settings.json"), JSON.stringify({ packages: options.packages ?? [] })),
 			writeFile(join(this.agent, "pi-simple-subagents", "settings.json"), JSON.stringify({
 				models: { quick: options.workerModel ?? selected }, capabilities: options.capabilities ?? {}, longRunningReminderMinutes: 0,
+				maxActiveWorkers: options.maxActiveWorkers ?? 5,
 			})),
 		]);
 	}
@@ -149,6 +150,10 @@ class Scenario {
 		return ((await readOptional(this.launchFile)) ?? "").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 	}
 
+	extendDeadline(ms: number) {
+		this.deadline = this.started + ms;
+	}
+
 	checkProgress(label: string, checkPrimary = true) {
 		if (interrupted) throw new Error(`Interrupted by ${interrupted} during ${label}`);
 		this.provider?.assertHealthy();
@@ -186,6 +191,13 @@ class Scenario {
 
 	async messages() { return this.client!.getMessages(); }
 	async prompt(text: string) { await this.step(`prompt ${text.slice(0, 100)}`, () => this.client!.prompt(text)); }
+
+	async callSubagent(action: "start" | "status" | "result" | "cancel", args: Record<string, unknown> = {}) {
+		const after = (await this.messages()).length;
+		await this.prompt(`subagent-call ${action} ${JSON.stringify(args)}`);
+		return this.wait(`subagent ${action} tool result`, async () =>
+			subagentResults((await this.messages()).slice(after))[0]);
+	}
 
 	async startedJob(after = 0) {
 		return this.wait("structured start result", async () => {
@@ -272,6 +284,19 @@ class Scenario {
 
 function subagentResults(messages: Message[]): ToolResult[] {
 	return messages.filter((m): m is ToolResult => m.role === "toolResult" && m.toolName === "subagent");
+}
+
+function firstText(result: ToolResult): string {
+	const block = result.content.find((part): part is { type: "text"; text: string } => part.type === "text");
+	assert.ok(block, JSON.stringify(result.content));
+	return block.text;
+}
+
+function payloadOf(result: ToolResult): Record<string, any> {
+	assert.notEqual(result.isError, true, firstText(result));
+	const payload = JSON.parse(firstText(result));
+	assert.ok(payload && typeof payload === "object" && !Array.isArray(payload));
+	return payload;
 }
 
 function notices(messages: Message[], jobId: string) {
@@ -793,6 +818,115 @@ const scenarios: Record<string, (s: Scenario) => Promise<void>> = {
 		assert.equal((await s.step("reopen outgoing session", () => client.switchSession(sessionFile))).cancelled, false);
 		assert.equal(notices(await s.step("read reopened history", () => client.getMessages()), job.jobId).length, 0);
 		assert.equal((await s.inbox(sessionId, job.jobId)).read, false);
+	},
+
+	async "twenty-worker-capacity"(s) {
+		s.extendDeadline(60_000);
+		await s.configure({ maxActiveWorkers: 20 });
+		const { sessionId } = await s.launch({ tools: "subagent,bash", noExtensions: true });
+
+		const rejectedBefore = (await s.messages()).length;
+		await s.prompt("delegate-batch count=21 type=full then=expect-rejected");
+		const rejected = await s.wait("oversized batch rejection", async () =>
+			subagentResults((await s.messages()).slice(rejectedBefore))[0]);
+		assert.equal(rejected.isError, true);
+		assert.match(firstText(rejected), /Invalid subagent arguments.*20/i);
+		assert.equal((await s.launches()).filter((entry) => entry.worker).length, 0);
+
+		const emptyStatus = payloadOf(await s.callSubagent("status"));
+		assert.deepEqual(emptyStatus.capacity, { limit: 20, occupied: 0, available: 20 });
+		assert.deepEqual(emptyStatus.active, []);
+
+		const holdDir = join(s.root, "holds");
+		await mkdir(holdDir, { recursive: true });
+		const beforeBatch = (await s.messages()).length;
+		await s.prompt(`delegate-batch count=20 type=full holdDir=${holdDir}`);
+		const batch = await s.wait("20-job start result", async () => {
+			const message = subagentResults((await s.messages()).slice(beforeBatch))[0];
+			if (!message) return;
+			const payload = payloadOf(message);
+			return payload.jobs?.length === 20 ? payload.jobs : undefined;
+		});
+		assert.equal(batch.length, 20);
+		assert.equal(new Set(batch.map((job: { jobId: string }) => job.jobId)).size, 20);
+
+		const fullStatus = payloadOf(await s.callSubagent("status"));
+		assert.deepEqual(fullStatus.capacity, { limit: 20, occupied: 20, available: 0 });
+		assert.equal(fullStatus.active.length, 20);
+
+		const extra = await s.callSubagent("start", {
+			jobs: [{ name: "Fixture extra", task: "echo-tools", model: "quick", context: "fresh", access: "inherit" }],
+		});
+		assert.equal(extra.isError, true);
+		const extraError = JSON.parse(firstText(extra));
+		assert.equal(extraError.code, "at_capacity");
+		assert.match(extraError.message, /0 available/);
+
+		const readinessFiles = Array.from({ length: 20 }, (_, index) => join(holdDir, `hold-${index + 1}.json`));
+		const live = await s.wait("20 concurrent held workers", async () => {
+			const workerLaunches = (await s.launches()).filter((entry) => entry.worker);
+			if (workerLaunches.length !== 20 || workerLaunches.some((entry) => !isAlive(entry))) return;
+			const holds = await Promise.all(readinessFiles.map(async (path) => await readJsonIfPresent(path) as Identity | undefined));
+			if (holds.some((identity) => !identity || !isAlive(identity))) return;
+			if (s.workers().length !== 20) return;
+			return { workerLaunches, holds: holds as Identity[] };
+		});
+		assert.equal(new Set(live.workerLaunches.map((entry) => entry.pid)).size, 20);
+		assert.equal(new Set(live.holds.map((entry) => entry.pid)).size, 20);
+		const activeStatus = payloadOf(await s.callSubagent("status"));
+		assert.equal(activeStatus.capacity.occupied, 20);
+		assert.equal(activeStatus.active.length, 20);
+		assert.ok(activeStatus.active.every((job: { activity?: { phase?: string; tool?: string } }) =>
+			job.activity?.phase === "tool" && job.activity?.tool === "bash"), JSON.stringify(activeStatus.active));
+
+		const cancelled = batch.slice(0, 3) as Array<{ jobId: string; name: string }>;
+		for (const job of cancelled) {
+			const payload = payloadOf(await s.callSubagent("cancel", { jobId: job.jobId }));
+			assert.ok(["cancelling", "cancelled"].includes(payload.state), JSON.stringify(payload));
+		}
+		await s.wait("3 cancelled workers cleaned up and persisted", async () => {
+			for (let index = 0; index < cancelled.length; index++) {
+				if (isAlive(live.holds[index]!)) return;
+				const record = await readJsonIfPresent(join(s.agent, "pi-simple-subagents", "inbox", `${sessionId}.json`)) as Record<string, InboxMessageRecord> | undefined;
+				const saved = record?.[cancelled[index]!.jobId];
+				if (!saved || saved.outcome !== "cancelled") return;
+			}
+			return true;
+		});
+		for (const job of cancelled) assert.equal((await s.inbox(sessionId, job.jobId)).read, false);
+		const afterCancel = payloadOf(await s.callSubagent("status"));
+		assert.deepEqual(afterCancel.capacity, { limit: 20, occupied: 17, available: 3 });
+		assert.equal(afterCancel.active.length, 17);
+
+		const completed = batch.slice(3, 6) as Array<{ jobId: string; name: string }>;
+		for (let index = 3; index < 6; index++) await writeFile(`${readinessFiles[index]}.release`, "");
+		for (let offset = 0; offset < completed.length; offset++) {
+			const job = completed[offset]!;
+			const saved = await s.inbox(sessionId, job.jobId);
+			assert.equal(saved.outcome, "completed", saved.message);
+			assert.equal(saved.read, false);
+			await s.wait(`completion notice for ${job.jobId}`, async () =>
+				notices(await s.messages(), job.jobId).length === 1 ? true : undefined);
+			const result = payloadOf(await s.callSubagent("result", { jobId: job.jobId }));
+			assert.equal(result.outcome, "completed");
+			assert.equal(typeof result.message, "string");
+			assert.ok(result.message.length > 0);
+			assert.equal((await s.inbox(sessionId, job.jobId, true)).read, true);
+		}
+
+		const remaining = batch.slice(6) as Array<{ jobId: string }>;
+		await Promise.all(readinessFiles.slice(6).map((path) => writeFile(`${path}.release`, "")));
+		for (const job of remaining) assert.equal((await s.inbox(sessionId, job.jobId)).outcome, "completed");
+		await s.wait("all 20 worker and hold processes exited", async () =>
+			[...live.workerLaunches, ...live.holds].every((entry) => !isAlive(entry)) ? true : undefined);
+		const finalStatus = payloadOf(await s.callSubagent("status"));
+		assert.deepEqual(finalStatus.capacity, { limit: 20, occupied: 0, available: 20 });
+		assert.deepEqual(finalStatus.active, []);
+		const savedInbox = await readJsonIfPresent(join(s.agent, "pi-simple-subagents", "inbox", `${sessionId}.json`)) as Record<string, InboxMessageRecord>;
+		assert.equal(Object.keys(savedInbox).length, 20);
+		assert.equal(Object.values(savedInbox).filter((record) => record.outcome === "completed").length, 17);
+		assert.equal(Object.values(savedInbox).filter((record) => record.outcome === "cancelled").length, 3);
+		assert.equal((await s.inbox(sessionId, completed[0]!.jobId, true)).read, true);
 	},
 
 	async "unsupported-builtin-worker"(s) {

@@ -6,11 +6,11 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { matchesKey, Text } from "@earendil-works/pi-tui";
-import { SubagentParams, prepareSubagentArguments } from "./tool-schema.ts";
+import { matchesKey, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { createSubagentParams, prepareSubagentArguments } from "./tool-schema.ts";
 import { createWorkerFork } from "./forks.ts";
 import { InboxStore, inboxFilePath } from "./inbox.ts";
-import { MAX_ACTIVE_WORKERS, ToolError } from "./types.ts";
+import { ToolError } from "./types.ts";
 import { parseToolInput } from "./validate.ts";
 import { Supervisor, type DispatchSnapshot } from "./supervisor.ts";
 import { RpcWorkerAdapter } from "./worker.ts";
@@ -18,7 +18,8 @@ import { loadCatalog, type Catalog } from "./settings.ts";
 import { snapshotTools } from "./worker-loadout.ts";
 
 const STATUS_KEY = "pi-simple-subagents";
-const styleFinishedRow = (row: string) => `\x1b[38;2;80;87;91m${row}\x1b[39m`;
+const FINISHED_ROW_COLOR = "\x1b[38;2;80;87;91m";
+const styleFinishedRow = (row: string) => `${FINISHED_ROW_COLOR}${row}\x1b[39m`;
 const START_GUIDANCE = "You can end your turn now; completion notices will wake you. Continue only if you already have other work. Don’t duplicate delegated tasks, sleep, or poll. Call `result` after the notice arrives.";
 
 type ErrorDetails = { code: string; message: string };
@@ -96,7 +97,22 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			},
 			onStatusChange: (rows) => {
 				try {
-					if (latestCtx?.mode === "tui") latestCtx.ui.setWidget(STATUS_KEY, rows, { placement: "belowEditor" });
+					if (latestCtx?.mode !== "tui") return;
+					const options = { placement: "belowEditor" } as const;
+					if (!rows) {
+						latestCtx.ui.setWidget(STATUS_KEY, undefined, options);
+						return;
+					}
+					latestCtx.ui.setWidget(STATUS_KEY, () => ({
+						render(width) {
+							// Keep the stock widget's horizontal inset without letting rows wrap.
+							const inset = width > 2 ? 1 : 0;
+							return rows.map((row) => " ".repeat(inset) + truncateToWidth(
+								row, width - 2 * inset, row.startsWith(FINISHED_ROW_COLOR) ? styleFinishedRow("…") : "…",
+							));
+						},
+						invalidate() {},
+					}), options);
 				} catch {
 					/* ignore */
 				}
@@ -118,13 +134,15 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 	const registerToolOnce = (catalog: Catalog) => {
 		if (registered) return;
 		const optInCapabilities = [...catalog.capabilities].filter(([, capability]) => capability.loading === undefined);
+		const { maxActiveWorkers } = catalog;
+		const parameters = createSubagentParams(maxActiveWorkers);
 		registered = true;
 		pi.registerTool({
 			name: "subagent",
 			label: "Subagent",
 			description:
 				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. " +
-				`Up to ${MAX_ACTIVE_WORKERS} jobs can occupy slots at once, including jobs that are cancelling. New jobs are rejected at capacity, not queued. ` +
+				`Up to ${maxActiveWorkers} jobs can occupy slots at once, including jobs that are cancelling. New jobs are rejected at capacity, not queued. ` +
 				'Use "start" with a jobs array even for a single worker. Use "status" for active work and unread results; "result" and "cancel" take a jobId. ' +
 				"Workers share your working directory, run in separate named session forks, and cannot spawn workers.",
 			promptSnippet: "Delegate one-shot tasks to background workers and collect their results.",
@@ -134,8 +152,8 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 				"Batch independent tasks, avoid overlapping edits, and do not duplicate work already delegated.",
 				"Wait for the job's completion notice before calling `result`. Do not poll for completion or read the inbox directly.",
 			],
-			parameters: SubagentParams,
-			prepareArguments: prepareSubagentArguments,
+			parameters,
+			prepareArguments: (raw) => prepareSubagentArguments(raw, parameters),
 			execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
 				latestCtx = ctx;
 				let input;
@@ -267,8 +285,9 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 						const capacity = parsed.capacity as { occupied?: number; limit?: number };
 						const active = Array.isArray(parsed.active) ? parsed.active.length : 0;
 						const unread = Array.isArray(parsed.unread) ? parsed.unread.length : 0;
+						const used = `${capacity.occupied ?? active}${typeof capacity.limit === "number" ? `/${capacity.limit}` : ""}`;
 						return new Text(
-							theme.fg("muted", `workers ${String(capacity.occupied ?? active)}/${String(capacity.limit ?? MAX_ACTIVE_WORKERS)} active, ${unread} unread`),
+							theme.fg("muted", `workers ${used} active, ${unread} unread`),
 							0,
 							0,
 						);

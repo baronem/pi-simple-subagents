@@ -137,6 +137,83 @@ function sh(value: string) { return `'${value.replaceAll("'", `'\\''`)}'`; }
 const isNotice = (value: string) => /^Subagent “.+?” \(.+?\) (completed|failed|cancelled) in /m.test(value);
 
 function handlePrimary(prompt: string, segment: Obj[], request: LoggedRequest, injectWrongResult: () => boolean, errorFile?: string): Decision {
+	if (prompt.startsWith("subagent-call ")) {
+		const rest = prompt.slice("subagent-call ".length);
+		const space = rest.indexOf(" ");
+		const action = space < 0 ? rest : rest.slice(0, space);
+		if (!["start", "status", "result", "cancel"].includes(action)) {
+			throw new WireError("subagent-call", "start, status, result, or cancel", action, "Unsupported subagent fixture action");
+		}
+		let args: Obj = {};
+		if (space >= 0) {
+			const rawArgs = rest.slice(space + 1).trim();
+			try { args = JSON.parse(rawArgs); }
+			catch { throw new WireError("subagent-call", "JSON object arguments", rawArgs, "Malformed subagent fixture arguments"); }
+			if (!object(args)) throw new WireError("subagent-call", "JSON object arguments", rawArgs, "Malformed subagent fixture arguments");
+		}
+		const calls = segment.flatMap((m) => m.role === "assistant" ? m.tool_calls ?? [] : []);
+		const call = calls.find((entry: Obj) => {
+			if (entry.function?.name !== "subagent") return false;
+			try { return JSON.parse(entry.function.arguments).action === action; }
+			catch { return false; }
+		});
+		if (!call) return tool("subagent", { ...args, action });
+		const result = segment.find((m) => m.role === "tool" && m.tool_call_id === call.id);
+		return text(result ? `PRIMARY_TOOL_DONE:${action}` : "PRIMARY_WAITING");
+	}
+	if (prompt.startsWith("delegate-batch ")) {
+		const then = /\sthen=([\w-]+)/.exec(prompt)?.[1];
+		if (then && then !== "expect-rejected") {
+			throw new WireError("start", "then=expect-rejected or no suffix", prompt, "Unsupported batch fixture script");
+		}
+		const count = Number(/\bcount=(\d+)/.exec(prompt)?.[1] ?? "0");
+		if (!Number.isInteger(count) || count < 1 || count > 50) {
+			throw new WireError("start", "count between 1 and 50", prompt, "Unsupported batch fixture count");
+		}
+		const calls = segment.flatMap((m) => m.role === "assistant" ? m.tool_calls ?? [] : []);
+		const start = calls.find((entry: Obj) => {
+			if (entry.function?.name !== "subagent") return false;
+			try { return JSON.parse(entry.function.arguments).action === "start"; }
+			catch { return false; }
+		});
+		if (!start) {
+			const type = /\btype=(\w+)/.exec(prompt)?.[1] ?? "scout";
+			const context = /\bcontext=(\w+)/.exec(prompt)?.[1] ?? "fresh";
+			const scopes = /\bscopes=(\S+)/.exec(prompt)?.[1];
+			let access: unknown = type === "full" ? "inherit" : { read: ["**"] };
+			if (scopes) {
+				try { access = JSON.parse(scopes); }
+				catch { throw new WireError("start", "JSON access object", scopes, "Malformed fixture scopes"); }
+			}
+			const holdDir = /\bholdDir=(\S+)/.exec(prompt)?.[1];
+			const baseTask = /\stask=(.*?)(?:\s+then=\w+)?$/.exec(prompt)?.[1] ?? "echo-tools";
+			const jobs = Array.from({ length: count }, (_, index) => ({
+				name: `Fixture batch ${index + 1}`,
+				task: holdDir
+					? `scope-tools ${JSON.stringify([["bash", {
+						command: [process.execPath, holdScript, join(holdDir, `hold-${index + 1}.json`)].map(sh).join(" "),
+					}]])}`
+					: baseTask,
+				model: "quick",
+				context,
+				access,
+			}));
+			return subagent("start", { jobs });
+		}
+		const raw = (() => {
+			const message = segment.find((m) => m.role === "tool" && m.tool_call_id === start.id);
+			return message ? content(message) : undefined;
+		})();
+		const started = parseSubagentToolResult("start", raw, then === "expect-rejected" ? {
+			expectRejection: true, rejectionCode: "invalid_input", allowUnstructuredRejection: true,
+		} : {});
+		if (started.status === "unexpected") {
+			throw new WireError("start", started.expected, started.actual, `Unexpected batch start tool result: ${started.reason}`, "unexpected_response");
+		}
+		if (started.status === "rejected") return text(`PRIMARY_BATCH_REJECTED:${started.code}`);
+		if (started.status !== "ok") return text("PRIMARY_WAITING");
+		return text(`PRIMARY_BATCH_STARTED:${started.payload.jobs.length}`);
+	}
 	if (prompt === "codemode-mcp") {
 		const [result] = toolResults(segment);
 		return result === undefined ? tool("codemode", { code: "return await tools.mcp__fixture__ping({})" }) : text(`CODEMODE_MCP:${excerpt(result)}`);

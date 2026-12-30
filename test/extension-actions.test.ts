@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { Check } from "typebox/value";
 import simpleSubagents from "../index.ts";
 import { CANCELLED_MESSAGE, RpcWorkerAdapter, type WorkerHandle, type WorkerOutcome } from "../src/worker.ts";
 
@@ -54,7 +56,7 @@ async function withAgent(fn: (agentDir: string) => Promise<void>): Promise<void>
 	}
 }
 
-async function writeSettings(agentDir: string, capabilities: Record<string, unknown> = {}, longRunningReminderMinutes = 0): Promise<void> {
+async function writeSettings(agentDir: string, capabilities: Record<string, unknown> = {}, longRunningReminderMinutes = 0, maxActiveWorkers = 5): Promise<void> {
 	await mkdir(join(agentDir, "pi-simple-subagents"), { recursive: true });
 	await writeFile(
 		join(agentDir, "pi-simple-subagents", "settings.json"),
@@ -62,6 +64,7 @@ async function writeSettings(agentDir: string, capabilities: Record<string, unkn
 			models: { quick: { model: "fixture/model", thinking: "off", description: "Fixture" } },
 			capabilities,
 			longRunningReminderMinutes,
+			maxActiveWorkers,
 		}),
 	);
 }
@@ -144,13 +147,23 @@ test("tool execution returns structured errors, status payloads, and one start g
 	await withAgent(async (agentDir) => {
 		await writeSettings(agentDir, {
 			blocked: { description: "Uninstalled fixture capability", packages: ["git:missing-profile/not-installed"], tools: ["fixture_tool"] },
-		});
+		}, 0, 20);
 		const { tools, sent, emit } = createApi();
 		const ctx = context({ dir: "/unused", file: "/unused/primary.jsonl" });
 		await emit("session_start", { type: "session_start" }, ctx);
 		const tool = tools.get("subagent");
 		assert.ok(tool);
 		try {
+			assert.match(tool.description, /Up to 20 jobs/);
+			assert.ok(tool.prepareArguments);
+			const job = { name: "Job", task: "Do work", model: "quick", context: "fresh", access: "inherit" };
+			const batch = { action: "start", jobs: Array.from({ length: 20 }, () => job) };
+			const oversized = { ...batch, jobs: [...batch.jobs, job] };
+			assert.equal(Check(tool.parameters, batch), true);
+			assert.equal(Check(tool.parameters, oversized), false);
+			assert.deepEqual(tool.prepareArguments(batch), batch);
+			assert.throws(() => tool.prepareArguments!(oversized), /\/jobs/);
+
 			const error = await tool.execute("bad-status", { action: "status", jobId: "x" } as never, undefined, undefined, ctx);
 			const errorDetails = { code: "invalid_input", message: 'Field "jobId" is not allowed for action "status".' };
 			assert.equal(error.isError, true);
@@ -160,7 +173,7 @@ test("tool execution returns structured errors, status payloads, and one start g
 			const status = await tool.execute("status", { action: "status" } as never, undefined, undefined, ctx);
 			const statusPayload = JSON.parse(resultText(status.content));
 			assert.deepEqual(statusPayload, {
-				capacity: { limit: 5, occupied: 0, available: 5 },
+				capacity: { limit: 20, occupied: 0, available: 20 },
 				active: [],
 				unread: [],
 			});
@@ -288,11 +301,15 @@ test("turn_end sends one steering nudge for an overdue completion without acknow
 			});
 			assert.deepEqual(nudge.options, { triggerTurn: true, deliverAs: "steer" });
 
-			assert.ok(Array.isArray(latestWidget) && latestWidget.some((row) => typeof row === "string" && row.includes("Blocked")));
-			assert.match(
-				latestWidget[0] as string,
-				/^\x1b\[38;2;80;87;91m○ \[quick\] Blocked · finished · \d+s total\x1b\[39m$/,
-			);
+			assert.equal(typeof latestWidget, "function");
+			const widget = (latestWidget as () => { render(width: number): string[] })();
+			const rows = widget.render(80);
+			assert.equal(rows.length, 1);
+			assert.match(rows[0]!, /^ \x1b\[38;2;80;87;91m○ \[quick\] Blocked · finished · \d+s total\x1b\[39m$/);
+			const narrow = widget.render(14);
+			assert.equal(narrow.length, 1);
+			assert.equal(visibleWidth(narrow[0]!), 13);
+			assert.match(stripTerminalSequences(narrow[0]!), /^ ○ \[quick\] B…$/);
 			const widgetBeforeAck = latestWidget;
 			// Even a custom message with a matching job ID must not acknowledge unless it is a completion.
 			await emit("message_start", { message: { ...nudge.message, role: "custom", details: notice.message.details } }, ctx);

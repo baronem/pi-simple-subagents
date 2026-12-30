@@ -14,6 +14,7 @@ export interface Catalog {
  models: ReadonlyMap<string, SelectedModel & { description: string }>;
  capabilities: ReadonlyMap<string, Capability>;
  longRunningReminderMinutes: number;
+ maxActiveWorkers: number;
 }
 
 export function settingsFilePath(agentDir: string): string {
@@ -36,11 +37,14 @@ function list(value: unknown, path: string, allowEmpty: boolean): string[] {
 }
 
 export function parseCatalog(raw: unknown, find: (provider: string, id: string) => Model<any> | undefined, warn: (message: string) => void): Catalog {
- const root = object(raw, "settings", ["models", "capabilities", "longRunningReminderMinutes"]);
+ const root = object(raw, "settings", ["models", "capabilities", "longRunningReminderMinutes", "maxActiveWorkers"]);
  const models = new Map<string, SelectedModel & { description: string }>();
  const capabilities = new Map<string, Capability>();
  const minutes = Object.hasOwn(root, "longRunningReminderMinutes") ? root.longRunningReminderMinutes : 10;
  if (typeof minutes !== "number" || !Number.isFinite(minutes * 60_000) || minutes < 0) throw new Error("settings.longRunningReminderMinutes must be a finite nonnegative interval");
+ if (!Object.hasOwn(root, "maxActiveWorkers")) throw new Error("settings.maxActiveWorkers is required and must be a positive integer");
+ const maxActiveWorkers = root.maxActiveWorkers;
+ if (typeof maxActiveWorkers !== "number" || !Number.isSafeInteger(maxActiveWorkers) || maxActiveWorkers < 1) throw new Error("settings.maxActiveWorkers must be a positive integer");
  for (const [alias, value] of Object.entries(object(root.models, "settings.models"))) {
   const path = `settings.models.${alias}`;
   if (string(alias, path) !== alias) throw new Error(`${path}: alias has surrounding whitespace`);
@@ -79,11 +83,11 @@ export function parseCatalog(raw: unknown, find: (provider: string, id: string) 
   capabilities.set(name, { description, packages, tools, ...(loading ? { loading } : {}) });
  }
  if (!models.size) throw new Error("at least one valid worker model alias is required");
- return { models, capabilities, longRunningReminderMinutes: minutes };
+ return { models, capabilities, longRunningReminderMinutes: minutes, maxActiveWorkers };
 }
 
 export async function loadCatalog(agentDir: string, find: Parameters<typeof parseCatalog>[1], warn: Parameters<typeof parseCatalog>[2]): Promise<Catalog> {
  const path = settingsFilePath(agentDir);
  try { return parseCatalog(JSON.parse(await readFile(path, "utf8")), find, warn); }
- catch (error) { throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)} (a valid worker model is required)`); }
+ catch (error) { throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`); }
 }

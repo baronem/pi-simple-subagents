@@ -5,7 +5,6 @@ import type { InboxStore } from "./inbox.ts";
 import type { CreatedFork, ForkRequest } from "./forks.ts";
 import type { Capability, Catalog } from "./settings.ts";
 import {
-	MAX_ACTIVE_WORKERS,
 	ToolError,
 	type Access,
 	type ActiveJobInfo,
@@ -17,6 +16,7 @@ import {
 	type SelectedModel,
 } from "./types.ts";
 import { CANCELLED_MESSAGE, type WorkerActivityUpdate, type WorkerAdapter, type WorkerHandle, type WorkerOutcome } from "./worker.ts";
+import { formatElapsed, formatStatusWidget } from "./status-widget.ts";
 
 export interface DispatchSnapshot {
 	cwd: string;
@@ -74,7 +74,6 @@ interface Job {
 	name: string;
 	model: string;
 	inherited: boolean;
-	finishedRuntime?: string;
 	stopReminder?: () => void;
 	stopLaunch?: () => void;
 	crashRuntime?: string;
@@ -109,35 +108,10 @@ const LAUNCH_STAGGER_MS = 500;
 
 interface PendingCompletion {
 	notice: CompletionNotice;
+	model: string;
+	inherited: boolean;
 	queuedAtMono?: number;
 	nudged: boolean;
-}
-
-function formatElapsed(ms: number): string {
-	const seconds = Math.max(0, Math.floor(ms / 1000));
-	const minutes = Math.floor(seconds / 60);
-	if (!minutes) return `${seconds}s`;
-	return `${minutes}m${seconds % 60 ? `${seconds % 60}s` : ""}`;
-}
-
-export function formatStatusWidget(
-	jobs: ReadonlyArray<Pick<Job, "name" | "model" | "inherited" | "finishedRuntime" | "activity" | "startedMono">>,
-	nowMono: number,
-	styleFinishedRow?: (row: string) => string,
-): string[] | undefined {
-	if (jobs.length === 0) return undefined;
-	return jobs.map((job) => {
-		const chars = Array.from(job.name);
-		const name = chars.length <= 40 ? job.name : `${chars.slice(0, 35).join("")}…`;
-		const { phase, tool, startedMono } = job.activity;
-		const activity = phase === "responding" ? "thinking" : phase === "tool" ? tool || phase : phase;
-		const label = `${job.inherited ? "●" : "○"} [${job.model}] ${name} · `;
-		if (job.finishedRuntime) {
-			const row = label + `finished · ${job.finishedRuntime} total`;
-			return styleFinishedRow ? styleFinishedRow(row) : row;
-		}
-		return label + `${activity} · ${formatElapsed(nowMono - startedMono)} / ${formatElapsed(nowMono - job.startedMono)}`;
-	});
 }
 
 export function selectCapabilities(access: Access, catalog: Catalog): Capability[] {
@@ -171,16 +145,12 @@ export type StartResult = { jobs: Array<{ jobId: string; name: string; state: "r
  */
 export class Supervisor {
 	private readonly deps: SupervisorDeps & Required<Pick<SupervisorDeps, "resolveLoadout" | "nowWall" | "nowMono" | "makeJobId" | "armLaunch" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">>;
-	private readonly finishedRows = new Map<string, Job>();
 	private readonly saving = new Map<string, Job>();
 	private readonly pending = new Map<string, PendingCompletion>();
 	private escapeBatch?: Set<string>;
 
 	acknowledge(jobId: string): void {
-		if (this.pending.delete(jobId)) {
-			this.finishedRows.delete(jobId);
-			this.refreshWidget();
-		}
+		if (this.pending.delete(jobId)) this.refreshWidget();
 	}
 
 	observeEscape(signal: AbortSignal): void {
@@ -267,7 +237,7 @@ export class Supervisor {
 		if (this.disposed) {
 			throw new ToolError("invalid_input", "This session is shutting down; workers can no longer be started in it.");
 		}
-		const available = MAX_ACTIVE_WORKERS - this.active.size;
+		const available = this.deps.catalog.maxActiveWorkers - this.active.size;
 		if (entries.length > available) {
 			throw new ToolError("at_capacity", `Requested ${entries.length} worker slots; ${available} available.`);
 		}
@@ -450,8 +420,8 @@ export class Supervisor {
 		this.cancelToolReveal(job);
 		if (job.crashPublication) {
 			// `done` now confirms cleanup. Do not write or announce a second result.
-			job.finishedRuntime = job.crashRuntime;
-			if (this.isVisible(job) && (this.saving.has(job.jobId) || this.pending.has(job.jobId))) this.finishedRows.set(job.jobId, job);
+			// If publication finished while the slot was still occupied, the
+			// unacknowledged pending entry becomes visible after this release.
 			this.releaseSlot(job);
 			try { await job.crashPublication; }
 			finally { job.resolveTerminal(); }
@@ -474,11 +444,7 @@ export class Supervisor {
 	private async publishResult(job: Job, outcome: WorkerOutcome, cleanupConfirmed: boolean): Promise<void> {
 		const runtime = job.crashRuntime ?? formatElapsed(this.deps.nowMono() - job.startedMono);
 		this.saving.set(job.jobId, job);
-		if (cleanupConfirmed) {
-			job.finishedRuntime = runtime;
-			if (this.isVisible(job)) this.finishedRows.set(job.jobId, job);
-			this.releaseSlot(job);
-		}
+		if (cleanupConfirmed) this.releaseSlot(job);
 		const resultOutcome: Outcome = outcome.kind;
 		const message = outcome.kind === "completed" ? outcome.text : outcome.message;
 		let persisted = true;
@@ -498,7 +464,6 @@ export class Supervisor {
 		this.terminalJobs.set(job.jobId, { name: job.name, outcome: resultOutcome });
 		this.saving.delete(job.jobId);
 		if (!persisted) {
-			this.finishedRows.delete(job.jobId);
 			this.refreshWidget();
 			try {
 				this.deps.notifyWarning?.(
@@ -512,8 +477,14 @@ export class Supervisor {
 			return;
 		}
 		if (this.isVisible(job)) {
-			const entry: PendingCompletion = { notice: { jobId: job.jobId, name: job.name, outcome: resultOutcome, runtime }, nudged: false };
+			const entry: PendingCompletion = {
+				notice: { jobId: job.jobId, name: job.name, outcome: resultOutcome, runtime },
+				model: job.model,
+				inherited: job.inherited,
+				nudged: false,
+			};
 			this.pending.set(job.jobId, entry);
+			this.refreshWidget();
 			if (this.escapeBatch) {
 				this.escapeBatch.add(job.jobId);
 				this.held.add(job.jobId);
@@ -585,9 +556,9 @@ export class Supervisor {
 		const unread = await this.deps.inbox.listUnread();
 		return {
 			capacity: {
-				limit: MAX_ACTIVE_WORKERS,
+				limit: this.deps.catalog.maxActiveWorkers,
 				occupied: this.active.size,
-				available: MAX_ACTIVE_WORKERS - this.active.size,
+				available: this.deps.catalog.maxActiveWorkers - this.active.size,
 			},
 			active: [...this.active.values()].map((job) => ({
 				jobId: job.jobId,
@@ -677,7 +648,6 @@ export class Supervisor {
 	private async cancelAllSilent(): Promise<void> {
 		// Invalidate the outgoing owner's notices before cancelling anything.
 		this.generation++;
-		this.finishedRows.clear();
 		this.pending.clear();
 		this.held.clear();
 		this.escapeBatch = undefined;
@@ -751,10 +721,26 @@ export class Supervisor {
 	private refreshWidget(): void {
 		if (this.disposed) return;
 		try {
-			const jobs = [...this.active.values(), ...this.finishedRows.values()].filter((job) => job.generation === this.generation).map((job) =>
-				job.widgetActivityOverride ? { ...job, activity: job.widgetActivityOverride } : job,
-			);
-			this.deps.onStatusChange(formatStatusWidget(jobs, this.deps.nowMono(), this.deps.styleFinishedRow));
+			const active = [...this.active.values()]
+				.filter((job) => job.generation === this.generation)
+				.map((job) => ({
+					name: job.name,
+					model: job.model,
+					inherited: job.inherited,
+					startedMono: job.startedMono,
+					activity: job.widgetActivityOverride ?? job.activity,
+				}));
+			// A crashed job keeps its slot until cleanup is confirmed. Show its
+			// active/stopping row only; expose its pending notice after release.
+			const pending = [...this.pending.entries()]
+				.filter(([jobId]) => !this.active.has(jobId))
+				.map(([, entry]) => ({
+					name: entry.notice.name,
+					model: entry.model,
+					inherited: entry.inherited,
+					runtime: entry.notice.runtime,
+				}));
+			this.deps.onStatusChange(formatStatusWidget(active, pending, this.deps.nowMono(), this.deps.styleFinishedRow));
 		} catch {
 			/* widget is best effort */
 		}

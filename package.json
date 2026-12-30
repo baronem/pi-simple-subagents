@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "test:rpc": "node --import tsx test/rpc.integration.mts",
-    "test:tui": "python3 test/tui.smoke.py"
+    "test:tui": "python3 test/test_terminal_screen.py && python3 test/tui.smoke.py"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

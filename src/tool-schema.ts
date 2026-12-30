@@ -1,6 +1,5 @@
 import { Type, type Static } from "typebox";
 import { Check, Errors } from "typebox/value";
-import { MAX_ACTIVE_WORKERS } from "./types.ts";
 
 const list = (description: string) => Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description });
 const StartJobSchema = Type.Object({
@@ -20,19 +19,21 @@ const StartJobSchema = Type.Object({
 }, { additionalProperties: false });
 
 // The schema defines the wire shape; parseToolInput enforces action-specific rules.
-export const SubagentParams = Type.Object({
-	action: Type.Union([Type.Literal("start"), Type.Literal("status"), Type.Literal("result"), Type.Literal("cancel")]),
-	jobs: Type.Optional(Type.Array(StartJobSchema, { minItems: 1, maxItems: MAX_ACTIVE_WORKERS, description: 'Required for "start", even for one worker.' })),
-	jobId: Type.Optional(Type.String({ minLength: 1, description: 'Required for "result" and "cancel". The job ID returned by "start".' })),
-}, { additionalProperties: false });
+export function createSubagentParams(maxActiveWorkers: number) {
+	return Type.Object({
+		action: Type.Union([Type.Literal("start"), Type.Literal("status"), Type.Literal("result"), Type.Literal("cancel")]),
+		jobs: Type.Optional(Type.Array(StartJobSchema, { minItems: 1, maxItems: maxActiveWorkers, description: 'Required for "start", even for one worker.' })),
+		jobId: Type.Optional(Type.String({ minLength: 1, description: 'Required for "result" and "cancel". The job ID returned by "start".' })),
+	}, { additionalProperties: false });
+}
 
-export type SubagentArgs = Static<typeof SubagentParams>;
+export type SubagentArgs = Static<ReturnType<typeof createSubagentParams>>;
 
 // Reject malformed restrictions before Pi can coerce or remove them.
-export function prepareSubagentArguments(raw: unknown): SubagentArgs {
-	if (!Check(SubagentParams, raw)) {
-		const issue = Errors(SubagentParams, raw).at(0);
+export function prepareSubagentArguments(raw: unknown, schema: ReturnType<typeof createSubagentParams>): SubagentArgs {
+	if (!Check(schema, raw)) {
+		const issue = Errors(schema, raw).at(0);
 		throw new Error(`Invalid subagent arguments at ${issue?.instancePath || "/"}: ${issue?.message ?? "does not match the tool schema"}`);
 	}
-	return raw;
+	return raw as SubagentArgs;
 }

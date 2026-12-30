@@ -1,4 +1,3 @@
-export const MAX_ACTIVE_WORKERS = 5;
 export const BASELINE_TOOLS = ["read","grep","find","ls","edit","write"] as const;
 
 export const CONTEXT_MODES = ["fresh", "inherit"] as const;

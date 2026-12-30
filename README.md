@@ -28,11 +28,14 @@ Create `<agent-dir>/pi-simple-subagents/settings.json`:
       "tools": ["websearch", "webfetch"]
     }
   },
-  "longRunningReminderMinutes": 10
+  "longRunningReminderMinutes": 10,
+  "maxActiveWorkers": 5
 }
 ```
 
 Choose a model and thinking level available in your Pi registry. The orchestrator sees alias and capability names and descriptions, not the underlying model IDs or package sources. Unknown models and unsupported thinking levels omit only the affected alias with a warning. A missing or malformed file, or no valid aliases, makes the tool unavailable. Settings are user-wide and loaded at startup/reload, not between jobs. The tool is not offered with `--no-session` or in workers.
+
+`maxActiveWorkers` is a required positive safe integer with no default. It caps how many worker slots a session can occupy. The integration suite exercises 20 concurrent workers with a local fixture provider; practical capacity depends on the machine, provider limits, and workload. **Upgrading:** add this field to existing settings before starting Pi or running `/reload`. Use `5` to keep the previous capacity. A missing or invalid value leaves the tool unavailable.
 
 Capabilities are optional. `web` is just an example. Use the exact sources of packages already installed and enabled in Pi. A worker loads the enabled extension entries from the requested sources, but exposes only the named tools. Missing required packages or tools fail that job before the task is sent; the worker does not install packages or substitute another model or thinking level.
 
@@ -107,13 +110,17 @@ File grants use Picomatch. Use `package.json` for one file or `src/**` for every
 | `result` | `jobId` | Saved outcome and answer; marks the result read |
 | `cancel` | `jobId` | Requests cancellation; the slot stays occupied until the worker stops |
 
-At most five workers can occupy slots, including those cancelling. Admission is all-or-nothing with no queue; after admission, a startup failure affects only its own job. An admitted batch reserves all its slots immediately and returns the accepted IDs in the same `start` payload. Within that batch, the first worker launches immediately and subsequent launches are scheduled 500 ms apart; this spacing applies only within the batch, not across calls, and does not throttle provider requests. A scheduled job still occupies its slot, remains cancellable, and its admission-based elapsed time includes the wait. Batch independent work and avoid overlapping edits. After starting jobs, the orchestrator can end its turn; completion notices will wake it.
+At most `maxActiveWorkers` workers can occupy slots in a session at once. Scheduled, starting, running, and cancelling workers all hold a slot — cancelling workers keep theirs until cleanup is confirmed, so a worker whose cleanup cannot be confirmed stays counted. A finished worker whose completion notice has not appeared yet no longer occupies a slot, and neither do saved-but-unread results. Admission is all-or-nothing with no queue; after admission, a startup failure affects only its own job. An admitted batch reserves all its slots immediately and returns the accepted IDs in the same `start` payload. Within that batch, the first worker launches immediately and subsequent launches are scheduled 500 ms apart; this spacing applies only within the batch, not across calls, and does not throttle provider requests. A scheduled job still occupies its slot, remains cancellable, and its admission-based elapsed time includes the wait. Batch independent work and avoid overlapping edits. After starting jobs, the orchestrator can end its turn; completion notices will wake it.
 
 Wait for the completion notice before calling `result`. Do not poll for completion or read the inbox directly. Notices contain the outcome and runtime, not the answer. They use Pi's normal follow-up queue and can wake an idle orchestrator. Escape interrupts the current orchestrator run, not its workers. A completion notice dropped by Escape can be sent again; a delivered notice is not replayed. The inbox persists independently of notices and reloads.
 
 Pi drains the follow-up queue when the orchestrator would otherwise stop, so continued tool use can delay a notice even after its result is saved. Once a notice has waited at least 30 seconds, the extension can send a one-time steering nudge at a tool-turn boundary. The nudge is a hint, not a delivery deadline. The actual notice stays on the follow-up queue.
 
-The widget starts with `○` for explicit access or `●` for inherited access, followed by the model alias, job name, current activity, and elapsed times. Before a spaced launch begins, the job's activity phase is `scheduled` in both `status` and the widget; it then becomes `starting`. A finished row holds its final runtime until the notice appears and does not consume a slot.
+The widget sits below the editor and never exceeds six physical lines, however many workers are running. Worker rows start with `○` for explicit access or `●` for inherited access, followed by the model alias, job name, current activity, and elapsed times. Before a spaced launch begins, the job's activity phase is `scheduled` in both `status` and the widget; it then becomes `starting`.
+
+Active workers get up to five lines, oldest admission first: with five or fewer, every worker has its own line; with more, the four oldest lines are shown and the fifth reads `↳ N more active (4/T shown)`, where `T` is the active count and `N = T − 4`. (Order here is admission order, not elapsed time or recent activity, so the visible set stays stable as workers change state.) A separate final line tracks completion notices, oldest pending first: no notices means no line, exactly one shows the worker's normal gray `finished` row with its final runtime, and two or more collapse to one gray line, `↳ N finished · notices pending`. This line can appear on its own when there are no active workers. A worker only reaches that line once its result has been persisted and its notice is pending — so there can be a brief moment after its active row disappears before the gray line appears — and it does not consume a slot while waiting. `status` always lists every active worker, including ones the widget summarises. Long lines are truncated to the terminal width rather than wrapped, which is what keeps the widget at six physical lines on narrow terminals.
+
+Notice delivery and reading the answer are separate events. A pending-notice line clears when that completion notice actually appears in the conversation, whether or not anyone has called `result` yet; the saved answer can stay unread in the inbox after its widget line is gone, and calling `result` neither delivers nor acknowledges a notice.
 
 Long-running workers get visible steering reminders every 10 minutes by default. Each includes elapsed time and the worker’s session path. A reminder can wake an idle orchestrator or reach a busy one after its current tool batch. These are not timeouts. Set `longRunningReminderMinutes` to change the interval, or `0` to disable reminders.
 
@@ -142,9 +149,11 @@ To list scenarios or run just one while iterating:
 ```sh
 npm run test:rpc -- --list
 npm run test:rpc -- --scenario happy-path
+npm run test:rpc -- --scenario twenty-worker-capacity
 npm run test:rpc -- --jobs 2
 npm run test:tui -- --list
 npm run test:tui -- --scenario widget-escape-tree
+npm run test:tui -- --scenario widget-overflow
 ```
 
 Serial RPC remains the default; `--jobs 2` runs two whole isolated RPC scenarios at a time, starts no further scenarios after a failure, and lets in-flight cleanup finish.

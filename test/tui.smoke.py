@@ -9,6 +9,10 @@ Scenarios:
   widget-escape-tree  one live worker widget row, Escape recovery of a queued
                       completion while a busy parent is interrupted, and one
                       /tree dismissal + committed silent cancellation.
+  widget-overflow     more than five active workers summarised oldest-first
+                      in the widget, multiple pending completion notices
+                      summarised on the separate gray line, and a narrow
+                      terminal redraw.
   reload-catalog      one visible catalog update after /reload and one removal
                       case when no configured model alias remains valid.
 
@@ -21,6 +25,7 @@ Set PSS_KEEP=1 to keep temp dirs; temp dirs are also kept on failure.
 import argparse
 import fcntl
 import json
+from collections import Counter
 import os
 import pty
 import re
@@ -37,6 +42,7 @@ import termios
 import time
 import traceback
 from pathlib import Path
+from terminal_screen import TerminalScreen
 
 ROOT = Path(__file__).resolve().parent.parent
 EXTENSION = ROOT / "index.ts"
@@ -62,6 +68,10 @@ interrupted = None
 ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ANSI_OSC = re.compile(r"\x1b\][^\x07]*(?:\x07|\x1b\\)")
 ANSI_APC = re.compile(r"\x1b_[^\x1b]*(?:\x1b\\)")
+WIDGET_ROW_RE = re.compile(
+    r"^ (?:[●○] \[quick\]|↳ (?:\d+ more active \(\d+/\d+ shown\)|\d+ finished · notices pending))"
+)
+GRAY_RGB = (80, 87, 91)
 
 
 class HarnessError(Exception):
@@ -164,6 +174,7 @@ class Scenario:
         self.server = None
         self.primary = None
         self.fd = None
+        self.view = TerminalScreen(40, 140)
         self.output = bytearray()
         self.primary_exit_expected = False
         self.pty_eof = False
@@ -261,6 +272,7 @@ class Scenario:
                     }
                 },
                 "longRunningReminderMinutes": 0,
+                "maxActiveWorkers": 5,
             }
         )
 
@@ -394,6 +406,7 @@ class Scenario:
                 self.pty_eof = True
                 break
             self.output.extend(chunk)
+            self.view.feed(chunk)
             try:
                 more, _, _ = select.select([self.fd], [], [], 0)
             except (OSError, ValueError):
@@ -426,6 +439,33 @@ class Scenario:
 
     def screen_since(self, mark: int = 0) -> str:
         return strip_ansi(bytes(self.output[mark:]))
+
+    def current_lines(self):
+        return [line.rstrip() for line in self.view.lines()]
+
+    def current_screen_text(self) -> str:
+        return "\n".join(self.current_lines())
+
+    def current_widget_rows(self):
+        # PTY reads can split a synchronized redraw. Never match a test
+        # predicate against the temporary grid after erasing but before repainting.
+        if not self.view.frame_complete:
+            return []
+        return [
+            (index, line.rstrip())
+            for index, line in enumerate(self.view.lines())
+            if WIDGET_ROW_RE.match(line.rstrip())
+        ]
+
+    def set_terminal_size(self, rows: int, cols: int):
+        if self.fd is None:
+            raise HarnessError("PTY is not open")
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.view.resize(rows, cols)
+        # The PTY slave is not the child's controlling terminal, so resizing
+        # it does not deliver SIGWINCH; notify Pi explicitly.
+        if self.primary is not None and self.primary.poll() is None:
+            os.kill(self.primary.pid, signal.SIGWINCH)
 
     def write_input(self, data):
         if isinstance(data, str):
@@ -528,6 +568,26 @@ class Scenario:
     def notice_count(self):
         return sum(text.count('"customType":"pi-simple-subagents"') for text in self.session_texts())
 
+    def completion_notice_job_ids(self, session_id=None):
+        job_ids = []
+        for text in self.session_texts(session_id):
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise HarnessError(f"corrupt session message: {error}; content: {excerpt(line, 300)}") from error
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") != "custom_message" or entry.get("customType") != "pi-simple-subagents":
+                    continue
+                details = entry.get("details")
+                if not isinstance(details, dict) or not isinstance(details.get("jobId"), str):
+                    raise HarnessError(f"completion notice without a jobId: {excerpt(line, 300)}")
+                job_ids.append(details["jobId"])
+        return job_ids
+
     def inbox_for(self, session_id: str):
         path = self.agent / "pi-simple-subagents" / "inbox" / f"{session_id}.json"
         try:
@@ -581,6 +641,9 @@ class Scenario:
                 lines.append(f"hold[{path.name}]={identity} alive={identity_alive(identity)}")
             except HarnessError as error:
                 lines.append(str(error))
+        current = self.current_screen_text()
+        if current:
+            lines.append(f"current screen:\n{excerpt(current, 1800)}")
         tail = self.terminal_tail(1600)
         if tail:
             lines.append(f"terminal tail:\n{tail}")
@@ -662,6 +725,7 @@ def run_widget_escape_tree(s: Scenario):
                 }
             },
             "longRunningReminderMinutes": 0,
+            "maxActiveWorkers": 5,
         }
     )
     s.launch_primary(session_id)
@@ -677,6 +741,7 @@ def run_widget_escape_tree(s: Scenario):
     s.submit(f"delegate-primary type=full context=fresh task=scope-tools {hold_task} then=wait")
     elapsed = elapsed_pattern()
     live_row = re.compile(rf"● \[quick\] Fixture full · bash · {elapsed} / {elapsed}")
+    live_widget_row = re.compile(rf"^ ● \[quick\] Fixture full · bash · {elapsed} / {elapsed}$")
     s.wait_screen_regex(live_row, live_mark, "live inherited worker widget row")
     s.check("widget shows inherited access marker and model placement for live worker", True)
     s.wait_until(
@@ -693,20 +758,49 @@ def run_widget_escape_tree(s: Scenario):
     # Short explicit-access worker finishes while the parent is busy in Bash;
     # its completion notice is queued, so the finished widget row stays visible.
     notices_before = s.notice_count()
-    short_mark = len(s.output)
     s.submit("delegate-primary type=scout context=fresh task=echo-tools then=escape")
     s.wait_until(
         "short worker completed record while parent is busy",
-        lambda: any(record.get("outcome") == "completed" for record in s.inbox_for(session_id).values()),
+        lambda: any(
+            record.get("name") == "Fixture scout" and record.get("outcome") == "completed"
+            for record in s.inbox_for(session_id).values()
+        ),
     )
+    scout_job_ids = [
+        job_id
+        for job_id, record in s.inbox_for(session_id).items()
+        if record.get("name") == "Fixture scout" and record.get("outcome") == "completed"
+    ]
+    s.check("finished scout has one persisted inbox job ID", len(scout_job_ids) == 1, str(scout_job_ids))
+    expected_scout_job_id = scout_job_ids[0]
     finished = elapsed_pattern()
-    finished_row = re.compile(rf"○ \[quick\] Fixture scout · finished · {finished} total")
-    s.wait_screen_regex(finished_row, short_mark, "finished explicit-access widget row while notice is queued")
-    s.check("widget shows explicit access marker and model placement for finished worker", True)
+    finished_row = re.compile(rf"^ ○ \[quick\] Fixture scout · finished · {finished} total$")
+
+    def live_and_finished_widget():
+        rows = s.current_widget_rows()
+        return (
+            len(rows) == 2
+            and live_widget_row.match(rows[0][1]) is not None
+            and finished_row.match(rows[1][1]) is not None
+        )
+
+    s.wait_until("live and finished rows on the current terminal screen", live_and_finished_widget)
+    rows = s.current_widget_rows()
+    s.check(
+        "widget shows explicit-access finished row on its own physical line while queued",
+        len(rows) == 2 and finished_row.match(rows[1][1]) is not None,
+        repr(s.current_widget_rows()),
+    )
+    s.check(
+        "single finished row is gray on the rendered screen",
+        s.view.foreground(rows[1][0], 1) == GRAY_RGB,
+        f"foreground={s.view.foreground(rows[1][0], 1)!r} row={rows[1][1]!r}",
+    )
+    notice_baseline = Counter(s.completion_notice_job_ids(session_id))
     s.check(
         "short completion notice is still queued while parent is busy",
-        s.notice_count() == notices_before,
-        f"notices {notices_before} -> {s.notice_count()}",
+        s.notice_count() == notices_before and notice_baseline[expected_scout_job_id] == 0,
+        f"notices {notices_before} -> {s.notice_count()}; job {expected_scout_job_id} count={notice_baseline[expected_scout_job_id]}",
     )
     s.check(
         "unrelated live worker remains blocked before Escape",
@@ -722,10 +816,10 @@ def run_widget_escape_tree(s: Scenario):
     s.write_input("\x1b")
 
     def notice_recovered():
-        count = s.notice_count()
-        if count > notices_before + 1:
-            raise CheckFailure("Escape replayed the completion notice more than once")
-        if count != notices_before + 1:
+        delta = Counter(s.completion_notice_job_ids(session_id)) - notice_baseline
+        if delta.get(expected_scout_job_id, 0) > 1 or any(count > 1 for count in delta.values()):
+            raise CheckFailure(f"Escape replayed a completion notice: {dict(delta)}")
+        if delta != Counter({expected_scout_job_id: 1}):
             return False
         records = s.inbox_for(session_id).values()
         if not any(record.get("outcome") == "completed" and record.get("read") is True for record in records):
@@ -734,7 +828,11 @@ def run_widget_escape_tree(s: Scenario):
 
     s.wait_until("Escape recovery notice, result read, and final reply", notice_recovered)
     s.wait_until("Escape stops the busy parent hold", lambda: not identity_alive(parent_hold))
-    s.check("Escape recovers the dropped notice exactly once", s.notice_count() == notices_before + 1)
+    s.check(
+        "Escape recovers the scout's exact inbox job ID notice once",
+        Counter(s.completion_notice_job_ids(session_id)) - notice_baseline == Counter({expected_scout_job_id: 1}),
+        f"expected job {expected_scout_job_id}; got notices {s.completion_notice_job_ids(session_id)}",
+    )
     s.check(
         "Escape left the unrelated live worker running",
         identity_alive(live_hold),
@@ -746,15 +844,20 @@ def run_widget_escape_tree(s: Scenario):
         str(s.inbox_for(session_id)),
     )
 
-    # The finished row is acknowledged when the recovered notice arrives; a
-    # later widget refresh should render only the live row in newly emitted output.
-    post_recovery_mark = len(s.output)
-    s.wait_screen_regex(live_row, post_recovery_mark, "live widget row refresh after notice acknowledgment")
-    emitted_after_recovery = s.screen_since(post_recovery_mark)
+    # The finished row is acknowledged when the recovered notice arrives.
+    # Assert against the emulated current screen, not newly emitted diff lines.
+    def live_only_widget():
+        rows = s.current_widget_rows()
+        return len(rows) == 1 and live_widget_row.match(rows[0][1]) is not None
+
+    s.wait_until("live-only widget on the current screen after notice acknowledgment", live_only_widget)
+    current_rows = s.current_widget_rows()
     s.check(
-        "finished widget row disappears after its notice arrives",
-        "Fixture scout · finished" not in emitted_after_recovery,
-        excerpt(emitted_after_recovery, 600),
+        "finished widget row disappears from the current screen after its notice arrives",
+        len(current_rows) == 1
+        and live_widget_row.match(current_rows[0][1]) is not None
+        and "Fixture scout · finished" not in s.current_screen_text(),
+        repr(current_rows),
     )
     s.check(
         "live worker remains blocked while the UI is idle",
@@ -836,6 +939,336 @@ def run_widget_escape_tree(s: Scenario):
     s.check_fixture_error()
 
 
+def run_widget_overflow(s: Scenario):
+    session_id = "overflow"
+    s.write_subagent_settings(
+        {
+            "models": {
+                "quick": {
+                    "model": "fixture/fixture-model",
+                    "thinking": "low",
+                    "description": "Fixture worker",
+                }
+            },
+            "longRunningReminderMinutes": 0,
+            "maxActiveWorkers": 10,
+        }
+    )
+    s.launch_primary(session_id)
+    elapsed = elapsed_pattern()
+    active_summary = "↳ 2 more active (4/6 shown)"
+    pending_summary = "↳ 3 finished · notices pending"
+    active_summary_row = " " + active_summary
+    pending_summary_row = " " + pending_summary
+    active_summary_8_row = " ↳ 4 more active (4/8 shown)"
+
+    # Keep a4 under the formatter's 40-codepoint name cutoff but long enough
+    # for the 48-column terminal render to require truncation.
+    worker_types = {"a4": "a4" + "x" * 22}
+
+    def worker_name(label: str) -> str:
+        return f"Fixture {worker_types.get(label, label)}"
+
+    def row_contiguous(rows):
+        indices = [index for index, _ in rows]
+        return indices == list(range(indices[0], indices[0] + len(indices))) if indices else True
+
+    active_patterns = {
+        label: re.compile(rf"^ ● \[quick\] {re.escape(worker_name(label))} · bash · {elapsed} / {elapsed}$")
+        for label in ("a1", "a2", "a3", "a4")
+    }
+
+    # Six workers blocked in real Bash holds. Admissions are sequential
+    # submits, so admission order is a1..a6; the widget must keep the four
+    # oldest rows and summarise the rest on the fifth active line.
+    holds = {}
+
+    def launch_blocked(label: str):
+        hold_path = s.tmp / f"overflow-{label}-hold.json"
+        holds[label] = hold_path
+        hold_command = " ".join(
+            shlex.quote(part)
+            for part in (shutil.which("node") or "node", str(HOLD_HELPER), str(hold_path))
+        )
+        hold_task = json.dumps([["bash", {"command": hold_command}]], separators=(",", ":"))
+        # scopes=\"inherit\" grants the parent's bash (object access has no
+        # bash tool); the distinct type= still gives each worker its name.
+        type_label = worker_types.get(label, label)
+        s.submit(f'delegate-primary type={type_label} context=fresh scopes="inherit" task=scope-tools {hold_task} then=wait')
+
+    for label in ("a1", "a2", "a3", "a4", "a5"):
+        launch_blocked(label)
+    launch_blocked("a6")
+
+    def six_active_widget_ready():
+        rows = s.current_widget_rows()
+        texts = [line for _, line in rows]
+        return (
+            len(rows) == 5
+            and row_contiguous(rows)
+            and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3", "a4")))
+            and texts[4] == active_summary_row
+        )
+
+    s.wait_until(
+        "six active workers blocked with four job rows and one summary on screen",
+        lambda: all(identity_alive(s.hold_identity(holds[label])) for label in ("a1", "a2", "a3", "a4", "a5", "a6"))
+        and six_active_widget_ready(),
+    )
+    rows = s.current_widget_rows()
+    texts = [line for _, line in rows]
+    s.check(
+        "six active workers render exactly five contiguous widget rows",
+        len(rows) == 5 and row_contiguous(rows),
+        repr(s.current_widget_rows()),
+    )
+    s.check(
+        "oldest four active identities appear in admission order a1, a2, a3, a4 above the overflow summary",
+        all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3", "a4")))
+        and texts[4] == active_summary_row,
+        repr(texts),
+    )
+
+    # Two more blocked workers; wait for their holds so a later release file
+    # cannot be seen before the hold process starts polling for it.
+    for label in ("a7", "a8"):
+        launch_blocked(label)
+    for label in ("a7", "a8"):
+        s.wait_until(
+            f"{label} hold readiness",
+            lambda label=label: identity_alive(s.hold_identity(holds[label])),
+        )
+    s.check(
+        "a7 and a8 holds are blocked before the busy-parent stage",
+        all(identity_alive(s.hold_identity(holds[label])) for label in ("a7", "a8")),
+    )
+
+    # A short worker finishes while the parent is busy in its own Bash hold,
+    # leaving exactly one pending notice: the single gray finished row.
+    s.submit("delegate-primary type=busy1 context=fresh task=echo-tools then=escape")
+    parent_hold_path = s.tmp / "primary-hold.json"
+    s.wait_until(
+        "busy parent hold readiness",
+        lambda: identity_alive(s.hold_identity(parent_hold_path)),
+    )
+    parent_hold = s.hold_identity(parent_hold_path)
+    s.wait_until(
+        "busy1 result persisted while parent is busy",
+        lambda: any(
+            record.get("name") == "Fixture busy1" and record.get("outcome") == "completed"
+            for record in s.inbox_for(session_id).values()
+        ),
+    )
+    busy_finished_row = re.compile(rf"^ ○ \[quick\] Fixture busy1 · finished · {elapsed} total$")
+
+    def single_pending_widget_ready():
+        rows = s.current_widget_rows()
+        texts = [line for _, line in rows]
+        return (
+            len(rows) == 6
+            and row_contiguous(rows)
+            and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3", "a4")))
+            and texts[4] == active_summary_8_row
+            and busy_finished_row.match(texts[5]) is not None
+        )
+
+    s.wait_until("eight active rows and one gray finished row on screen", single_pending_widget_ready)
+    rows = s.current_widget_rows()
+    texts = [line for _, line in rows]
+    s.check(
+        "eight active workers and one pending notice render exactly six contiguous widget rows",
+        len(rows) == 6
+        and row_contiguous(rows)
+        and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3", "a4")))
+        and texts[4] == active_summary_8_row
+        and busy_finished_row.match(texts[5]) is not None,
+        repr(texts),
+    )
+    s.check(
+        "single pending finished row is gray on the rendered screen",
+        s.view.foreground(rows[5][0], 1) == GRAY_RGB,
+        f"foreground={s.view.foreground(rows[5][0], 1)!r} row={texts[5]!r}",
+    )
+
+    # Releasing a7/a8 while the parent is still busy makes three notices
+    # pending at once (busy1, a7, a8) and drops the active count back to six.
+    for label in ("a7", "a8"):
+        Path(f"{holds[label]}.release").write_text("")
+
+    def released_results_saved():
+        records = s.inbox_for(session_id).values()
+        return all(
+            any(record.get("name") == f"Fixture {label}" and record.get("outcome") == "completed" for record in records)
+            for label in ("a7", "a8")
+        )
+
+    s.wait_until("a7 and a8 results persisted while parent is busy", released_results_saved)
+
+    def three_pending_widget_ready():
+        rows = s.current_widget_rows()
+        texts = [line for _, line in rows]
+        return (
+            len(rows) == 6
+            and row_contiguous(rows)
+            and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3", "a4")))
+            and texts[4] == active_summary_row
+            and texts[5] == pending_summary_row
+        )
+
+    s.wait_until("six active rows and gray multiple-notice summary on screen", three_pending_widget_ready)
+    rows = s.current_widget_rows()
+    texts = [line for _, line in rows]
+    s.check(
+        "six active workers and three pending notices render four worker rows plus two summaries",
+        len(rows) == 6
+        and row_contiguous(rows)
+        and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3", "a4")))
+        and texts[4] == active_summary_row
+        and texts[5] == pending_summary_row,
+        repr(texts),
+    )
+    s.check(
+        "multiple pending notices render in gray on the final row",
+        s.view.foreground(rows[5][0], 1) == GRAY_RGB,
+        f"foreground={s.view.foreground(rows[5][0], 1)!r} row={texts[5]!r}",
+    )
+    s.check(
+        "a7 and a8 holds exited after release",
+        all(not identity_alive(s.hold_identity(holds[label])) for label in ("a7", "a8")),
+    )
+
+    # Narrowing the terminal forces the long a4 row to truncate. The widget
+    # must remain six contiguous physical rows, with both summaries intact.
+    s.set_terminal_size(40, 48)
+    narrow_a4_prefix = f" ● [quick] {worker_name('a4')}"
+
+    def narrow_widget_ready():
+        rows = s.current_widget_rows()
+        texts = [line for _, line in rows]
+        return (
+            len(rows) == 6
+            and row_contiguous(rows)
+            and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3")))
+            and texts[3].startswith(narrow_a4_prefix)
+            and texts[3].endswith("…")
+            and texts[4] == active_summary_row
+            and texts[5] == pending_summary_row
+        )
+
+    s.wait_until("six-row widget redrawn with truncated long row at 48 columns", narrow_widget_ready)
+    rows = s.current_widget_rows()
+    texts = [line for _, line in rows]
+    s.check(
+        "long active worker row is truncated with an ellipsis at 48 columns",
+        texts[3].startswith(narrow_a4_prefix) and texts[3].endswith("…"),
+        repr(texts[3]),
+    )
+    s.check(
+        "narrow widget is exactly six contiguous physical rows with no wrapped continuation",
+        len(rows) == 6
+        and row_contiguous(rows)
+        and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3")))
+        and texts[4] == active_summary_row
+        and texts[5] == pending_summary_row,
+        repr(texts),
+    )
+    s.check(
+        "both summaries stay intact on separate rows at 48 columns and pending summary stays gray",
+        texts[4] == active_summary_row
+        and texts[5] == pending_summary_row
+        and s.view.foreground(rows[5][0], 1) == GRAY_RGB,
+        f"foreground={s.view.foreground(rows[5][0], 1)!r} rows={texts!r}",
+    )
+
+    # Match recovered notices to actual inbox job IDs, not just a total count.
+    inbox = s.inbox_for(session_id)
+    expected_by_name = {}
+    for name in ("Fixture busy1", "Fixture a7", "Fixture a8"):
+        matches = [
+            job_id
+            for job_id, record in inbox.items()
+            if record.get("name") == name and record.get("outcome") == "completed"
+        ]
+        s.check(f"exactly one completed inbox job ID for {name}", len(matches) == 1, str(matches))
+        expected_by_name[name] = matches[0]
+    expected_notice_counts = Counter(expected_by_name.values())
+    s.check(
+        "pending workers map to three distinct inbox job IDs",
+        len(expected_notice_counts) == 3 and all(count == 1 for count in expected_notice_counts.values()),
+        str(expected_by_name),
+    )
+    notice_baseline = Counter(s.completion_notice_job_ids(session_id))
+    s.check(
+        "none of the three pending inbox job IDs has a persisted notice before Escape",
+        all(notice_baseline[job_id] == 0 for job_id in expected_notice_counts),
+        f"expected={expected_by_name} baseline={dict(notice_baseline)}",
+    )
+
+    # Escape interrupts the busy parent and the extension recovers all three
+    # pending notices; the gray completion line then clears while the six
+    # blocked workers keep running.
+    s.write_input("\x1b")
+
+    def notices_recovered():
+        delta = Counter(s.completion_notice_job_ids(session_id)) - notice_baseline
+        if any(count > expected_notice_counts[job_id] for job_id, count in delta.items()):
+            raise CheckFailure(f"Escape replayed or invented a completion notice: {dict(delta)}")
+        if delta != expected_notice_counts:
+            return False
+        return any(
+            record.get("name") == "Fixture busy1" and record.get("read") is True
+            for record in s.inbox_for(session_id).values()
+        )
+
+    s.wait_until("all expected inbox job IDs recovered after Escape", notices_recovered)
+    s.wait_until("Escape stops the busy parent hold", lambda: not identity_alive(parent_hold))
+    delta = Counter(s.completion_notice_job_ids(session_id)) - notice_baseline
+    s.check(
+        "Escape recovers exactly one persisted notice for each expected worker's inbox job ID",
+        delta == expected_notice_counts,
+        f"expected={dict(expected_notice_counts)} actual_delta={dict(delta)} expected_by_name={expected_by_name}",
+    )
+    s.check(
+        "blocked workers remain running after notice recovery",
+        all(identity_alive(s.hold_identity(holds[label])) for label in ("a1", "a2", "a3", "a4", "a5", "a6")),
+    )
+
+    def pending_cleared_widget():
+        rows = s.current_widget_rows()
+        texts = [line for _, line in rows]
+        return (
+            len(rows) == 5
+            and row_contiguous(rows)
+            and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3")))
+            and texts[3].startswith(narrow_a4_prefix)
+            and texts[3].endswith("…")
+            and texts[4] == active_summary_row
+        )
+
+    s.wait_until("pending summary removed from current screen while active rows remain", pending_cleared_widget)
+    rows = s.current_widget_rows()
+    texts = [line for _, line in rows]
+    s.check(
+        "pending-notice summary disappears from current screen after notices arrive while live rows remain",
+        len(rows) == 5
+        and row_contiguous(rows)
+        and all(active_patterns[label].match(texts[i]) is not None for i, label in enumerate(("a1", "a2", "a3")))
+        and texts[3].startswith(narrow_a4_prefix)
+        and texts[3].endswith("…")
+        and texts[4] == active_summary_row
+        and pending_summary not in s.current_screen_text(),
+        repr(texts),
+    )
+
+    s.quit_primary()
+    s.wait_until(
+        "blocked holds exit after quit",
+        lambda: all(not identity_alive(s.hold_identity(holds[label])) for label in ("a1", "a2", "a3", "a4", "a5", "a6")),
+    )
+    s.check("quit cancels the summarised blocked workers", True)
+    s.check_fixture_error()
+
+
 def run_reload_catalog(s: Scenario):
     session_id = "reload"
     s.launch_primary(session_id)
@@ -882,6 +1315,7 @@ def run_reload_catalog(s: Scenario):
                 "tools": ["lookup"],
             }
         },
+        "maxActiveWorkers": 5,
     }
     reload_settings(json.dumps(updated))
     catalog_probe("updated", "true:true:true:false")
@@ -897,6 +1331,7 @@ def run_reload_catalog(s: Scenario):
             }
         },
         "capabilities": updated["capabilities"],
+        "maxActiveWorkers": 5,
     }
     reload_settings(json.dumps(removed))
     catalog_probe("removed", "false:false:false:false")
@@ -910,6 +1345,10 @@ SCENARIOS = {
     "widget-escape-tree": (
         "live worker widget, Escape notice recovery, and /tree dismissal + silent cancellation",
         run_widget_escape_tree,
+    ),
+    "widget-overflow": (
+        "six-plus active workers summarised oldest-first, multiple pending notices summarised gray",
+        run_widget_overflow,
     ),
     "reload-catalog": (
         "/reload updates the visible subagent catalog and removes it with no valid alias",
