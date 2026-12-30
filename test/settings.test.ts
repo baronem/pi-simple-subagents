@@ -28,3 +28,27 @@ test("malformed or absent config cannot produce a registered catalog", async () 
  }
  await assert.rejects(loadCatalog("/nonexistent-fixture-agent", find, () => undefined), /valid worker model/);
 });
+
+test("capabilities validate loading policy, empty tool grants, and paths", () => {
+ const models = { models: { quick: valid } };
+ const parse = (capabilities: Record<string, unknown>) => parseCatalog({ ...models, capabilities }, find, () => undefined);
+ const legacy = parse({ legacy: { description: "Legacy", packages: ["pkg"], tools: ["lookup"] } }).capabilities.get("legacy");
+ assert.deepEqual(legacy, { description: "Legacy", packages: ["pkg"], tools: ["lookup"] });
+ assert.equal(Object.hasOwn(legacy!, "loading"), false);
+ assert.deepEqual(parse({ hooks: { description: "Hooks", packages: ["pkg"], tools: [] } }).capabilities.get("hooks"), {
+  description: "Hooks", packages: ["pkg"], tools: [],
+ });
+ assert.equal(parse({ inherited: { description: "Hooks", packages: ["pkg"], tools: [], loading: "inherit" } }).capabilities.get("inherited")?.loading, "inherit");
+ assert.equal(parse({ always: { description: "Always", packages: ["pkg"], tools: [], loading: "always" } }).capabilities.get("always")?.loading, "always");
+
+ for (const loading of [null, "never", true, 1, []]) {
+  assert.throws(() => parse({ bad: { description: "Bad", packages: ["pkg"], tools: [], loading } }), /settings\.capabilities\.bad\.loading/);
+ }
+ assert.throws(() => parse({ bad: { description: "Bad", packages: ["pkg"], tools: ["lookup"], loading: "inherit" } }), /settings\.capabilities\.bad\.loading.*inherit.*tools/i);
+ assert.throws(() => parse({ bad: { description: "Bad", packages: ["pkg"], tools: [], loading: "inherit", extra: true } }), /settings\.capabilities\.bad\.extra/);
+ assert.throws(() => parse({ bad: { description: "Bad", packages: [], tools: [] } }), /settings\.capabilities\.bad\.packages/);
+ assert.throws(() => parse({ bad: { description: "Bad", packages: ["pkg"], tools: undefined } }), /settings\.capabilities\.bad\.tools/);
+ for (const tool of ["read", "subagent", "bad,name", "bad*", "-bad", "+bad", ""]) {
+  assert.throws(() => parse({ bad: { description: "Bad", packages: ["pkg"], tools: [tool] } }), /settings\.capabilities\.bad\.tools/);
+ }
+});

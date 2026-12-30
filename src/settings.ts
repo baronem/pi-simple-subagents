@@ -3,7 +3,13 @@ import { join } from "node:path";
 import { getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
 import { isThinkingLevel, BASELINE_TOOLS, type SelectedModel } from "./types.ts";
 
-export interface Capability { description: string; packages: readonly string[]; tools: readonly string[] }
+export type CapabilityLoading = "inherit" | "always";
+export interface Capability {
+ description: string;
+ packages: readonly string[];
+ tools: readonly string[];
+ loading?: CapabilityLoading;
+}
 export interface Catalog {
  models: ReadonlyMap<string, SelectedModel & { description: string }>;
  capabilities: ReadonlyMap<string, Capability>;
@@ -24,8 +30,8 @@ function string(value: unknown, path: string): string {
  if (typeof value !== "string" || !value.trim() || value.includes("\0")) throw new Error(`${path} must be a nonblank string`);
  return value.trim();
 }
-function list(value: unknown, path: string): string[] {
- if (!Array.isArray(value) || !value.length) throw new Error(`${path} must be a nonempty array`);
+function list(value: unknown, path: string, allowEmpty: boolean): string[] {
+ if (!Array.isArray(value) || (!allowEmpty && !value.length)) throw new Error(`${path} must be ${allowEmpty ? "an array" : "a nonempty array"}`);
  return value.map((v, i) => string(v, `${path}[${i}]`));
 }
 
@@ -59,12 +65,18 @@ export function parseCatalog(raw: unknown, find: (provider: string, id: string) 
  for (const [name, value] of Object.entries(object(root.capabilities === undefined ? {} : root.capabilities, "settings.capabilities"))) {
   const path = `settings.capabilities.${name}`;
   if (string(name, path) !== name) throw new Error(`${path}: name has surrounding whitespace`);
-  const entry = object(value, path, ["description", "packages", "tools"]);
+  const entry = object(value, path, ["description", "packages", "tools", "loading"]);
   const description = string(entry.description, `${path}.description`);
-  const packages = list(entry.packages, `${path}.packages`);
-  const tools = list(entry.tools, `${path}.tools`);
-  for (const name of tools) if ([...BASELINE_TOOLS, "subagent"].includes(name) || /[*,\s]/.test(name) || /^[+-]/.test(name)) throw new Error(`${path}.tools: reserved or invalid exact tool name ${name}`);
-  capabilities.set(name, { description, packages, tools });
+  const packages = list(entry.packages, `${path}.packages`, false);
+  const tools = list(entry.tools, `${path}.tools`, true);
+  for (const tool of tools) if ([...BASELINE_TOOLS, "subagent"].includes(tool) || /[*,\s]/.test(tool) || /^[+-]/.test(tool)) throw new Error(`${path}.tools: reserved or invalid exact tool name ${tool}`);
+  let loading: CapabilityLoading | undefined;
+  if (Object.hasOwn(entry, "loading")) {
+   if (entry.loading !== "inherit" && entry.loading !== "always") throw new Error(`${path}.loading must be "inherit" or "always"`);
+   loading = entry.loading;
+   if (loading === "inherit" && tools.length) throw new Error(`${path}.loading "inherit" requires tools to be []`);
+  }
+  capabilities.set(name, { description, packages, tools, ...(loading ? { loading } : {}) });
  }
  if (!models.size) throw new Error("at least one valid worker model alias is required");
  return { models, capabilities, longRunningReminderMinutes: minutes };

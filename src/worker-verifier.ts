@@ -1,8 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { canonicalEntry } from "./worker-loadout.ts";
-import { readWorkerManifest } from "./worker-file-guard.ts";
+import { canonicalEntry, readWorkerManifest } from "./worker-manifest.mjs";
 import { parseAccess } from "./file-scope.ts";
 import { BASELINE_TOOLS } from "./types.ts";
 

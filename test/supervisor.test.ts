@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { resolveLoadout } from "../src/worker-loadout.ts";
 import { InboxStore } from "../src/inbox.ts";
-import { Supervisor, formatStatusWidget, type DispatchSnapshot } from "../src/supervisor.ts";
+import { Supervisor, formatStatusWidget, selectCapabilities, type DispatchSnapshot } from "../src/supervisor.ts";
 import { CANCELLED_MESSAGE, type WorkerAdapter, type WorkerCallbacks, type WorkerHandle, type WorkerLaunchSpec, type WorkerOutcome } from "../src/worker.ts";
-import { ToolError, type Outcome } from "../src/types.ts";
+import { ToolError, type Access, type Outcome } from "../src/types.ts";
+import type { Capability, Catalog } from "../src/settings.ts";
 
 class FakeHandle implements WorkerHandle {
 	readonly pid = 424242;
@@ -75,6 +76,7 @@ interface Harness {
 	nudges: number[];
 	warnings: string[];
 	widgetUpdates: Array<string[] | undefined>;
+	loadoutCalls: Array<{ access: Access; capabilities: Capability[] }>;
 	setMono(ms: number): void;
 	snapshot(): DispatchSnapshot;
 	flush(): Promise<void>;
@@ -97,6 +99,7 @@ async function makeHarness(options: {
 	makeJobId?: () => string; failFork?: string; reminderMinutes?: number;
 	armReminder?: import("../src/supervisor.ts").SupervisorDeps["armReminder"];
 	sendReminder?: (message: string) => void; inboxGate?: boolean; throwNudge?: boolean;
+	capabilities?: Catalog["capabilities"];
 } = {}): Promise<Harness> {
 	const dir = await mkdtemp(join(tmpdir(), "pss-sup-"));
 	const inbox = new InboxStore(join(dir, "inbox", "main.json"), { gateDir: options.inboxGate ? join(dir, "gate") : undefined });
@@ -107,6 +110,7 @@ async function makeHarness(options: {
 	const nudges: number[] = [];
 	const warnings: string[] = [];
 	const widgetUpdates: Harness["widgetUpdates"] = [];
+	const loadoutCalls: Harness["loadoutCalls"] = [];
 	let jobCounter = 0;
 	const supervisor = new Supervisor({
 		inbox,
@@ -115,10 +119,11 @@ async function makeHarness(options: {
 			if (name === options.failFork) throw new Error("fixture fork failed");
 			return { sessionFile: join(dir, "worker.jsonl"), sessionId: "worker-session" };
 		},
-		catalog: { models: new Map([["quick", { provider: "prim", id: "main", thinking: "high", description: "fixture" }]]), capabilities: new Map(), longRunningReminderMinutes: options.reminderMinutes ?? 0 },
+		catalog: { models: new Map([["quick", { provider: "prim", id: "main", thinking: "high", description: "fixture" }]]), capabilities: options.capabilities ?? new Map(), longRunningReminderMinutes: options.reminderMinutes ?? 0 },
 		armReminder: options.armReminder,
 		sendReminder: options.sendReminder,
 		resolveLoadout: async (...args) => {
+			loadoutCalls.push({ access: args[0], capabilities: [...args[1]] });
 			await options.settingsGate;
 			return resolveLoadout(...args);
 		},
@@ -152,6 +157,7 @@ async function makeHarness(options: {
 		nudges,
 		warnings,
 		widgetUpdates,
+		loadoutCalls,
 		setMono: (ms) => {
 			mono = ms;
 		},
@@ -1052,4 +1058,67 @@ test("finish releases capacity, queue recovery resends only undelivered notices"
   h.supervisor.settled(true);
   assert.equal(h.notices.length, 2);
  } finally { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); }
+});
+
+test("capability loading table selects automatic and explicit names in order", () => {
+ const capabilities: Catalog["capabilities"] = new Map([
+  ["legacy", { description: "Legacy", packages: ["p1"], tools: ["legacy_tool"] }],
+  ["inherit-hooks", { description: "Inherited hooks", packages: ["p2"], tools: [], loading: "inherit" }],
+  ["always-hooks", { description: "Always hooks", packages: ["p3"], tools: [], loading: "always" }],
+ ]);
+ const catalog: Catalog = { models: new Map(), capabilities, longRunningReminderMinutes: 0 };
+ const names = (access: Access) => selectCapabilities(access, catalog).map((capability) => capability.description);
+ assert.deepEqual(names({}), ["Always hooks"]);
+ assert.deepEqual(names({ enable: ["legacy"] }), ["Legacy", "Always hooks"]);
+ assert.deepEqual(names({ enable: ["inherit-hooks"] }), ["Inherited hooks", "Always hooks"]);
+ assert.deepEqual(names("inherit"), ["Inherited hooks", "Always hooks"]);
+ assert.deepEqual(names({ enable: ["always-hooks"] }), ["Always hooks"]);
+ assert.deepEqual(names({ enable: ["legacy", "inherit-hooks", "legacy"] }), ["Legacy", "Inherited hooks", "Always hooks"]);
+ assert.deepEqual(names({ enable: ["always-hooks", "legacy"] }), ["Always hooks", "Legacy"]);
+ assert.throws(() => selectCapabilities({ enable: ["missing"] }, catalog), { code: "invalid_input", message: /Unknown capability: missing/ });
+});
+
+test("supervisor selects capabilities once per job and context does not change policy", async (t) => {
+ const capabilities: Catalog["capabilities"] = new Map([
+  ["legacy", { description: "Legacy", packages: ["p1"], tools: ["legacy_tool"] }],
+  ["hooks", { description: "Hooks", packages: ["p2"], tools: [], loading: "inherit" }],
+  ["always", { description: "Always", packages: ["p3"], tools: [], loading: "always" }],
+ ]);
+ const h = await makeHarness({ capabilities });
+ t.after(async () => { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); });
+ const jobs = [
+  { ...startInput, name: "fresh", context: "fresh" as const, access: { enable: ["legacy"] } as const },
+  { ...startInput, name: "inherit-context", context: "inherit" as const, access: { enable: ["legacy"] } as const },
+  { ...startInput, name: "inherited", access: "inherit" as const },
+ ];
+ h.supervisor.start(jobs, h.snapshot());
+ await waitFor(() => h.loadoutCalls.length === 3, "all loadout calls");
+ assert.deepEqual(h.loadoutCalls.map((call) => call.capabilities.map((capability) => capability.description)), [
+  ["Legacy", "Always"],
+  ["Legacy", "Always"],
+  ["Hooks", "Always"],
+ ]);
+ for (const call of h.loadoutCalls) await h.adapter.handles[h.loadoutCalls.indexOf(call)]?.cancel();
+});
+
+test("a capability package failure fails only its own job in a mixed batch", async (t) => {
+ const capabilities: Catalog["capabilities"] = new Map([
+  ["legacy", { description: "Legacy", packages: ["git:missing-profile/not-installed"], tools: ["lookup"] }],
+ ]);
+ const h = await makeHarness({ capabilities });
+ t.after(async () => { await h.supervisor.shutdown(); await rm(h.dir, { recursive: true, force: true }); });
+ const { jobs: [broken, sibling] } = h.supervisor.start([
+  { ...startInput, name: "broken", access: { enable: ["legacy"] } },
+  { ...startInput, name: "sibling" },
+ ], h.snapshot());
+ assert.ok(broken && sibling);
+ await waitFor(() => h.adapter.handles.length === 1, "sibling worker launch");
+ await waitFor(() => h.notices.some((notice) => notice.jobId === broken.jobId), "broken job notice");
+ const failed = await h.supervisor.result(broken.jobId);
+ assert.equal(failed.outcome, "failed");
+ assert.match(failed.message, /git:missing-profile\/not-installed/);
+ assert.equal(h.adapter.handles[0]?.spec.task, startInput.task);
+ h.adapter.handles[0]!.complete("sibling done");
+ await waitFor(() => h.notices.some((notice) => notice.jobId === sibling.jobId), "sibling notice");
+ assert.equal((await h.supervisor.result(sibling.jobId)).outcome, "completed");
 });

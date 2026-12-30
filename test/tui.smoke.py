@@ -40,11 +40,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EXTENSION = ROOT / "index.ts"
+# Derive the expected SDK worker from the extension under test, not ROOT, so
+# an installed-copy checkout expects its own sibling worker entry.
+SDK_WORKER = EXTENSION.parent / "src" / "worker-sdk.mjs"
 SERVE_FIXTURE = ROOT / "test" / "fixtures" / "serve-fixture.mts"
 HOLD_HELPER = ROOT / "test" / "fixtures" / "hold.mjs"
 OWNED_HELPER = ROOT / "test" / "fixtures" / "owned-processes.mjs"
 LAUNCH_LOG_HELPER = ROOT / "test" / "fixtures" / "pi-launch-log.cjs"
 PI_DIST = ROOT / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist"
+PRIMARY_CLI_PATHS = {(PI_DIST / "cli.js").resolve(), (PI_DIST / "bundle" / "cli.js").resolve()}
 OWNER_ENV = "SIMPLE_SUBAGENT_TEST_OWNER"
 
 SCENARIO_TIMEOUT_SECONDS = 35.0
@@ -156,6 +160,7 @@ class Scenario:
         self.server_log = self.tmp / "fixture-server.log"
         self.config = self.agent / "pi-simple-subagents" / "settings.json"
         self.launch_log = self.tmp / "pi-launches.jsonl"
+        self.primary_cli_path = None
         self.server = None
         self.primary = None
         self.fd = None
@@ -287,12 +292,14 @@ class Scenario:
         cli = next((p for p in (PI_DIST / "cli.js", PI_DIST / "bundle" / "cli.js") if p.is_file()), None)
         if cli is None:
             raise HarnessError("could not resolve the installed Pi CLI; run npm ci")
+        self.primary_cli_path = cli.resolve()
         self.fd, slave_fd = pty.openpty()
         try:
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
             env = self.child_env({
                 "TERM": "xterm-256color", "NODE_OPTIONS": f"--require={json.dumps(str(LAUNCH_LOG_HELPER))}",
-                "PSS_TEST_PI_CLI": str(cli), "PSS_TEST_LAUNCH_LOG": str(self.launch_log),
+                "PSS_TEST_PI_CLI": str(cli), "PSS_TEST_SDK_WORKER": str(SDK_WORKER),
+                "PSS_TEST_LAUNCH_LOG": str(self.launch_log),
             })
             self.primary = subprocess.Popen(
                 ["node", str(cli), "--agent-dir", str(self.agent), "--session-dir", str(self.sessions),
@@ -453,7 +460,13 @@ class Scenario:
             return []
         except OSError as error:
             raise HarnessError(f"could not read Pi launch log {self.launch_log}: {error}") from error
-        records = {}
+        # Preserve every record in file order: collapsing by (pid, startTime,
+        # worker) would hide duplicate launches that the counts must expose.
+        records = []
+        expected_worker = SDK_WORKER.resolve()
+        primary_paths = set(PRIMARY_CLI_PATHS)
+        if getattr(self, "primary_cli_path", None) is not None:
+            primary_paths.add(self.primary_cli_path)
         for line in text.splitlines():
             if not line.strip():
                 continue
@@ -466,6 +479,10 @@ class Scenario:
             pid = record.get("pid") if isinstance(record, dict) else None
             start_time = record.get("startTime") if isinstance(record, dict) else None
             worker = record.get("worker") if isinstance(record, dict) else None
+            entry = record.get("entry") if isinstance(record, dict) else None
+            entry_path = Path(entry).resolve() if isinstance(entry, str) and entry else None
+            is_worker_identity = worker is True and entry_path == expected_worker
+            is_primary_identity = worker is False and entry_path in primary_paths
             if (
                 isinstance(pid, bool)
                 or not isinstance(pid, int)
@@ -473,12 +490,15 @@ class Scenario:
                 or not isinstance(start_time, str)
                 or not start_time
                 or not isinstance(worker, bool)
+                or not (is_worker_identity or is_primary_identity)
             ):
                 raise HarnessError(
                     f"corrupt Pi launch log {self.launch_log}: invalid entry {excerpt(line, 240)}"
                 )
-            records[(pid, start_time, worker)] = {"pid": pid, "startTime": start_time, "worker": worker}
-        return list(records.values())
+            records.append(
+                {"pid": pid, "startTime": start_time, "worker": worker, "entry": str(entry_path)}
+            )
+        return records
 
     def launch_counts(self):
         records = self.launch_records()

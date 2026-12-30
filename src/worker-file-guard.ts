@@ -8,7 +8,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { compileFilePolicy, normalizeToolPath, parseAccess, type CheckFile } from "./file-scope.ts";
 import { scopedGrep } from "./scoped-grep.ts";
-import { MANIFEST_ENV, type ExpectedSelection, type Loadout } from "./worker-loadout.ts";
+import { readWorkerManifest } from "./worker-manifest.mjs";
+export { readWorkerManifest } from "./worker-manifest.mjs";
 
 function guardedRead(cwd: string, check: CheckFile): ReturnType<typeof createReadToolDefinition> {
 	return {
@@ -73,19 +74,6 @@ function guardedEdit(cwd: string, check: CheckFile): ReturnType<typeof createEdi
 			} }).execute(...args);
 		},
 	};
-}
-
-export function readWorkerManifest() {
- const config = JSON.parse(process.env[MANIFEST_ENV] ?? "null") as (Loadout & { marker: string; token: string; expected: ExpectedSelection }) | null;
- if (!config || typeof config.marker !== "string" || typeof config.token !== "string" || !config.token ||
-  !config.sources || typeof config.sources !== "object" || !Array.isArray(config.missing) ||
-  !config.expected || typeof config.expected.provider !== "string" || !config.expected.provider ||
-  typeof config.expected.modelId !== "string" || !config.expected.modelId ||
-  typeof config.expected.thinking !== "string" || !config.expected.thinking ||
-  Object.values(config.sources).some((paths) => !Array.isArray(paths) || paths.some((path) => typeof path !== "string"))) {
-  throw new Error("Invalid worker launch manifest.");
- }
- return config;
 }
 
 export default function workerFileGuard(pi: ExtensionAPI) {

@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { omitUnavailableEntries, resolveLoadout, type ToolSource } from "./worker-loadout.ts";
+import { resolveLoadout, type ToolSource } from "./worker-loadout.ts";
 import type { InboxStore } from "./inbox.ts";
 import type { CreatedFork, ForkRequest } from "./forks.ts";
-import type { Catalog } from "./settings.ts";
+import type { Capability, Catalog } from "./settings.ts";
 import {
 	MAX_ACTIVE_WORKERS,
 	ToolError,
+	type Access,
 	type ActiveJobInfo,
 	type ActivityInfo,
 	type ActivityPhase,
@@ -136,13 +137,35 @@ export function formatStatusWidget(
 	});
 }
 
+export function selectCapabilities(access: Access, catalog: Catalog): Capability[] {
+ const explicitNames = access === "inherit" ? [] : access.enable ?? [];
+ const selected: Capability[] = [];
+ const seen = new Set<string>();
+ for (const name of explicitNames) {
+  const capability = catalog.capabilities.get(name);
+  if (!capability) throw new ToolError("invalid_input", `Unknown capability: ${name}.`);
+  if (seen.has(name)) continue;
+  seen.add(name);
+  selected.push(capability);
+ }
+ for (const [name, capability] of catalog.capabilities) {
+  const automatic = access === "inherit"
+   ? capability.loading === "inherit" || capability.loading === "always"
+   : capability.loading === "always";
+  if (!automatic || seen.has(name)) continue;
+  seen.add(name);
+  selected.push(capability);
+ }
+ return selected;
+}
+
+export type StartResult = { jobs: Array<{ jobId: string; name: string; state: "running" }> };
+
 /**
  * Per-primary-session supervisor: owns active jobs, terminal
  * transitions, inbox persistence before notice delivery, and navigation
  * generation invalidation. A `cancelling` job still occupies its slot.
  */
-export type StartResult = { jobs: Array<{ jobId: string; name: string; state: "running" }> };
-
 export class Supervisor {
 	private readonly deps: SupervisorDeps & Required<Pick<SupervisorDeps, "resolveLoadout" | "nowWall" | "nowMono" | "makeJobId" | "widgetIntervalMs" | "cleanupConfirmTimeoutMs">>;
 	private readonly finishedRows = new Map<string, Job>();
@@ -244,11 +267,7 @@ export class Supervisor {
 		const prepared = entries.map((entry) => {
 			const model = this.deps.catalog.models.get(entry.model);
 			if (!model) throw new ToolError("invalid_input", `Unknown model alias: ${entry.model}.`);
-			const capabilities = entry.access === "inherit" ? [] : (entry.access.enable ?? []).map((name) => {
-				const capability = this.deps.catalog.capabilities.get(name);
-				if (!capability) throw new ToolError("invalid_input", `Unknown capability: ${name}.`);
-				return capability;
-			});
+			const capabilities = selectCapabilities(entry.access, this.deps.catalog);
 			const jobId = this.newJobId(preparedIds);
 			preparedIds.add(jobId);
 			return { entry, model, capabilities, job: this.prepareJob(entry, jobId) };
@@ -305,7 +324,7 @@ export class Supervisor {
 			if (!snapshot.parentSessionFile) {
 				throw new Error("The primary session file is unavailable, so a worker fork cannot be created.");
 			}
-			let loadout = await this.deps.resolveLoadout(input.access, capabilities, snapshot, snapshot.inheritedTools);
+			const loadout = await this.deps.resolveLoadout(input.access, capabilities, snapshot, snapshot.inheritedTools);
 			if (job.cancelRequested) {
 				await this.finish(job, { kind: "cancelled", message: CANCELLED_MESSAGE });
 				return;
@@ -325,41 +344,29 @@ export class Supervisor {
 				return;
 			}
 
-			for (;;) {
-				const handle = this.deps.adapter.launch({
-					cwd: snapshot.cwd, agentDir: snapshot.agentDir, sessionDir: snapshot.sessionDir, sessionFile: fork.sessionFile,
-					projectTrusted: snapshot.projectTrusted, loadout, thinking: model.thinking, provider: model.provider,
-					modelId: model.id, task: input.task,
-				}, {
-					onActivity: (update) => this.setActivity(job, update),
-					onUnexpectedExit: (outcome) => this.publishCrash(job, outcome),
-					onCleanupIndeterminate: (message) => {
-						job.cleanupIndeterminate = true;
-						job.state = "cancelling";
-						job.stopReminder?.();
-						this.setActivity(job, { phase: "stopping" });
-						this.deps.notifyWarning?.(message);
-						job.crashPublication ??= this.publishResult(job, { kind: "failed", message }, false);
-						void job.crashPublication.finally(job.resolveTerminal);
-						this.refreshWidget();
-					},
-				});
-				job.handle = handle;
-				if (!job.stopReminder) this.scheduleReminder(job, fork.sessionFile, 1);
-				if (job.cancelRequested) void handle.cancel().catch(() => undefined);
-				const outcome = await handle.done;
-				const reduced = !job.cancelRequested && outcome.kind === "failed" && outcome.unavailableEntries
-					? omitUnavailableEntries(loadout, outcome.unavailableEntries) : undefined;
-				if (!reduced) {
-					await this.finish(job, job.cancelRequested && outcome.kind === "failed" && outcome.unavailableEntries
-						? { kind: "cancelled", message: CANCELLED_MESSAGE } : outcome);
-					return;
-				}
-				// The previous process stopped before verifying model state or receiving a task.
-				// Each retry drops at least one optional entry, keeping the model, fork and slot.
-				loadout = reduced;
-				this.setActivity(job, { phase: "starting" }, true);
-			}
+			const handle = this.deps.adapter.launch({
+				cwd: snapshot.cwd, agentDir: snapshot.agentDir, sessionDir: snapshot.sessionDir, sessionFile: fork.sessionFile,
+				projectTrusted: snapshot.projectTrusted, loadout, thinking: model.thinking, provider: model.provider,
+				modelId: model.id, task: input.task,
+			}, {
+				onActivity: (update) => this.setActivity(job, update),
+				onUnexpectedExit: (outcome) => this.publishCrash(job, outcome),
+				onCleanupIndeterminate: (message) => {
+					job.cleanupIndeterminate = true;
+					job.state = "cancelling";
+					job.stopReminder?.();
+					this.setActivity(job, { phase: "stopping" });
+					this.deps.notifyWarning?.(message);
+					job.crashPublication ??= this.publishResult(job, { kind: "failed", message }, false);
+					void job.crashPublication.finally(job.resolveTerminal);
+					this.refreshWidget();
+				},
+			});
+			job.handle = handle;
+			if (!job.stopReminder) this.scheduleReminder(job, fork.sessionFile, 1);
+			if (job.cancelRequested) void handle.cancel().catch(() => undefined);
+			const outcome = await handle.done;
+			await this.finish(job, outcome);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			await this.finish(
