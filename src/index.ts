@@ -117,6 +117,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 
 	const registerToolOnce = (catalog: Catalog) => {
 		if (registered) return;
+		const optInCapabilities = [...catalog.capabilities].filter(([, capability]) => capability.loading === undefined);
 		registered = true;
 		pi.registerTool({
 			name: "subagent",
@@ -129,7 +130,7 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			promptSnippet: "Delegate one-shot tasks to background workers and collect their results.",
 			promptGuidelines: [
 				`Available worker models: ${[...catalog.models].map(([name, { description }]) => `${name}: ${description}`).join("; ")}`,
-				`Available capabilities: ${[...catalog.capabilities].map(([name, { description }]) => `${name}: ${description}`).join("; ") || "none"}`,
+				`Opt-in capabilities for \`access.enable\`: ${optInCapabilities.map(([name, { description }]) => `${name}: ${description}`).join("; ") || "none"}`,
 				"Batch independent tasks, avoid overlapping edits, and do not duplicate work already delegated.",
 				"Wait for the job's completion notice before calling `result`. Do not poll for completion or read the inbox directly.",
 			],

@@ -118,6 +118,28 @@ test("ephemeral sessions without both a session directory and file never registe
 	});
 });
 
+test("subagent prompt advertises only opt-in capabilities", async () => {
+	await withAgent(async (agentDir) => {
+		await writeSettings(agentDir, {
+			optIn: { description: "Opt-in only", packages: ["git:fixture/opt-in"], tools: ["opt_in_tool"] },
+			automaticInherit: { description: "Inherited automatic", packages: ["git:fixture/inherited"], tools: [], loading: "inherit" },
+			automaticAlways: { description: "Always automatic", packages: ["git:fixture/always"], tools: ["always_tool"], loading: "always" },
+		});
+		const { tools, emit } = createApi();
+		await emit("session_start", { type: "session_start" }, context({ dir: "/unused", file: "/unused/primary.jsonl" }));
+		const tool = tools.get("subagent");
+		assert.ok(tool);
+		const guidelines = tool.promptGuidelines ?? [];
+		assert.deepEqual(
+			guidelines.filter((guideline) => guideline.startsWith("Opt-in capabilities")),
+			["Opt-in capabilities for `access.enable`: optIn: Opt-in only"],
+		);
+		const joined = guidelines.join("\n");
+		assert.equal(joined.includes("automaticInherit"), false);
+		assert.equal(joined.includes("automaticAlways"), false);
+	});
+});
+
 test("tool execution returns structured errors, status payloads, and one start guidance block", async () => {
 	await withAgent(async (agentDir) => {
 		await writeSettings(agentDir, {
