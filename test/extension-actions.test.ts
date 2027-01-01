@@ -194,7 +194,7 @@ test("tool execution returns structured errors, status payloads, and one start g
 			assert.deepEqual(started.details, payload);
 			assert.equal(
 				started.content[1]?.type === "text" ? started.content[1].text : undefined,
-				"You can end your turn now; completion notices will wake you. Continue only if you already have other work. Don’t duplicate delegated tasks, sleep, or poll. Call `result` after the notice arrives.",
+				"End your turn now unless you already have other independent work to do. Doing no more work until subagents notify you is valid; do not invent work, poll, sleep, or check on subagents just to stay busy. Completion notices will wake you; call `result` only after the notice arrives.",
 			);
 
 			const deadline = Date.now() + 5000;

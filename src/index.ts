@@ -20,7 +20,7 @@ import { snapshotTools } from "./worker-loadout.ts";
 const STATUS_KEY = "pi-simple-subagents";
 const FINISHED_ROW_COLOR = "\x1b[38;2;80;87;91m";
 const styleFinishedRow = (row: string) => `${FINISHED_ROW_COLOR}${row}\x1b[39m`;
-const START_GUIDANCE = "You can end your turn now; completion notices will wake you. Continue only if you already have other work. Don’t duplicate delegated tasks, sleep, or poll. Call `result` after the notice arrives.";
+const START_GUIDANCE = "End your turn now unless you already have other independent work to do. Doing no more work until subagents notify you is valid; do not invent work, poll, sleep, or check on subagents just to stay busy. Completion notices will wake you; call `result` only after the notice arrives.";
 
 type ErrorDetails = { code: string; message: string };
 
@@ -143,14 +143,14 @@ export default function simpleSubagents(pi: ExtensionAPI) {
 			description:
 				"Delegate a one-shot task to a background worker, or check status, collect a result, or cancel a job. " +
 				`Up to ${maxActiveWorkers} jobs can occupy slots at once, including jobs that are cancelling. New jobs are rejected at capacity, not queued. ` +
-				'Use "start" with a jobs array even for a single worker. Use "status" for active work and unread results; "result" and "cancel" take a jobId. ' +
+				'Use "start" with a jobs array even for a single worker. Use "result" and "cancel" with a jobId. Call "result" only after that job’s completion notification arrives. Use "status" only for occasional inspection or recovery, not to poll. ' +
 				"Workers share your working directory, run in separate named session forks, and cannot spawn workers.",
 			promptSnippet: "Delegate one-shot tasks to background workers and collect their results.",
 			promptGuidelines: [
 				`Available worker models: ${[...catalog.models].map(([name, { description }]) => `${name}: ${description}`).join("; ")}`,
 				`Opt-in capabilities for \`access.enable\`: ${optInCapabilities.map(([name, { description }]) => `${name}: ${description}`).join("; ") || "none"}`,
 				"Batch independent tasks, avoid overlapping edits, and do not duplicate work already delegated.",
-				"Wait for the job's completion notice before calling `result`. Do not poll for completion or read the inbox directly.",
+				"Do not call `result` until after the subagent’s completion notification arrives. Do not poll for completion, use `status` to check for finished work, or read the inbox directly.",
 			],
 			parameters,
 			prepareArguments: (raw) => prepareSubagentArguments(raw, parameters),
